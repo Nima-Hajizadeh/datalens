@@ -1,4 +1,4 @@
-"""Pydantic v2 schemas for the DataLens API contract."""
+"""Pydantic v2 schemas for the DataLens v1 and v2 API contract."""
 
 from __future__ import annotations
 
@@ -9,8 +9,44 @@ from pydantic import BaseModel, Field
 ColumnType = Literal["numeric", "categorical", "text"]
 FilterLogic = Literal["AND", "OR"]
 SortDir = Literal["asc", "desc"]
-ChartType = Literal["scatter", "histogram", "box", "bar", "correlation"]
+FileFormat = Literal[
+    "csv",
+    "tsv",
+    "txt",
+    "xlsx",
+    "parquet",
+    "json",
+    "csv.gz",
+    "tsv.gz",
+    "txt.gz",
+    "json.gz",
+]
+ChartType = Literal[
+    "scatter",
+    "histogram",
+    "box",
+    "bar",
+    "correlation",
+    "volcano",
+    "ma",
+    "violin",
+    "strip",
+    "density",
+    "ecdf",
+    "qq",
+    "line",
+    "splom",
+    "pca",
+    "clustered_heatmap",
+]
 ExportFormat = Literal["csv", "tsv"]
+
+
+class SortSpec(BaseModel):
+    """Single sort key specification for multi-column stable sorting."""
+
+    column: str
+    dir: SortDir = "asc"
 
 
 class FilterRule(BaseModel):
@@ -20,25 +56,79 @@ class FilterRule(BaseModel):
     operator: str
     value: Any = None
     value2: Any = None
+    enabled: bool = True
+
+
+class FilterGroup(BaseModel):
+    """Recursive boolean filter group combining rules and nested sub-groups."""
+
+    logic: FilterLogic = "AND"
+    enabled: bool = True
+    rules: list[FilterRule] = Field(default_factory=list)
+    groups: list[FilterGroup] = Field(default_factory=list)
+
+
+FilterGroup.model_rebuild()
 
 
 class FilterState(BaseModel):
-    """Collection of filter rules, boolean combination logic, and sort config."""
+    """Collection of filter rules/groups, boolean logic, search, and sort config."""
 
     filters: list[FilterRule] = Field(default_factory=list)
     logic: FilterLogic = "AND"
     sort_by: Optional[str] = None
     sort_dir: SortDir = "asc"
+    group: Optional[FilterGroup] = None
+    sort: Optional[list[SortSpec]] = None
+    search: Optional[str] = None
+    search_columns: Optional[list[str]] = None
 
 
 class ColumnMeta(BaseModel):
-    """Summary metadata inferred for a dataset column at upload time."""
+    """Summary metadata inferred for a dataset column at upload or transform time."""
 
     name: str
     type: ColumnType
     unique_count: int
     missing_count: int
     missing_pct: float
+
+
+class TransformStep(BaseModel):
+    """Single non-destructive transformation recorded in a dataset's step history."""
+
+    id: str
+    op: str
+    params: dict[str, Any] = Field(default_factory=dict)
+    label: str = ""
+
+
+class StepHistoryEntry(BaseModel):
+    """Materialized step history entry exposed for UI undo/redo timelines."""
+
+    index: int
+    id: str
+    op: str
+    label: str
+    rows_after: int
+    cols_after: int
+    active: bool
+
+
+class ImportPreviewResponse(BaseModel):
+    """Preview payload returned before finalizing a multi-format import."""
+
+    filename: str
+    format: FileFormat
+    encoding: str
+    delimiter: str
+    sheets: list[str] = Field(default_factory=list)
+    selected_sheet: Optional[str] = None
+    total_rows: int
+    total_columns: int
+    columns: list[ColumnMeta]
+    preview_rows: list[list[Any]]
+    warnings: list[str] = Field(default_factory=list)
 
 
 class UploadResponse(BaseModel):
@@ -51,15 +141,39 @@ class UploadResponse(BaseModel):
     total_rows: int
     columns: list[ColumnMeta]
     warnings: list[str]
+    format: str = "delimited"
+    sheet_name: Optional[str] = None
+    sheets: list[str] = Field(default_factory=list)
+    type_overrides: dict[str, ColumnType] = Field(default_factory=dict)
+    step_count: int = 0
+
+
+class DatasetSummary(BaseModel):
+    """Compact metadata describing an active dataset in the workspace."""
+
+    dataset_id: str
+    filename: str
+    format: str
+    encoding: str
+    delimiter: str
+    sheet_name: Optional[str] = None
+    total_rows: int
+    total_columns: int
+    pinned: bool = False
+    step_count: int = 0
+    step_cursor: int = 0
+    derived_from: Optional[dict[str, Any]] = None
 
 
 class QueryRequest(BaseModel):
-    """Request payload for paginated, filtered, and sorted table rows."""
+    """Request payload for paginated or virtualized filtered and sorted table rows."""
 
     dataset_id: str
     filter_state: FilterState = Field(default_factory=FilterState)
     page: int = 1
     page_size: int = 50
+    offset: Optional[int] = None
+    limit: Optional[int] = None
 
 
 class QueryResponse(BaseModel):
