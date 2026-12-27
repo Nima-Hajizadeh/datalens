@@ -66,7 +66,10 @@ function getNumericColumns() {
 }
 
 function getCategoricalColumns() {
-  return (state.columns || []).filter((c) => c.type !== "numeric").map((c) => c.name);
+  const cols = (state.columns || []).filter((c) => c.type !== "numeric");
+  const lowCard = cols.filter((c) => c.type === "categorical");
+  const textCols = cols.filter((c) => c.type !== "categorical");
+  return [...lowCard, ...textCols].map((c) => c.name);
 }
 
 function getAllColumns() {
@@ -187,7 +190,7 @@ export async function runSelectedStatsTest(overrideTestType = null, overridePara
           params,
         }),
       },
-      "stats",
+      "stats_test",
       { progressLabel: "Running statistical analysis..." }
     );
     if (res.aborted || !res.data) {

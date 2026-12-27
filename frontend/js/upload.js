@@ -568,7 +568,7 @@ export function renderDatasetSwitcher() {
   clearChildren(container);
 
   const list = Array.isArray(state.datasets) ? state.datasets : [];
-  if (list.length === 0) {
+  if (list.length <= 1) {
     container.hidden = true;
     return;
   }
