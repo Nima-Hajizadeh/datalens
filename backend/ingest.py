@@ -1286,9 +1286,14 @@ def preview_file(
     preview_limit: int = 20,
 ) -> ImportPreviewResponse:
     """Inspect a file and return schema metadata, sheet names, warnings, and first N rows."""
-    if isinstance(preview_limit, bool) or not isinstance(preview_limit, int) or preview_limit < 0:
+    if (
+        isinstance(preview_limit, bool)
+        or not isinstance(preview_limit, int)
+        or preview_limit < 0
+        or preview_limit > 500
+    ):
         raise IngestError(
-            f"Invalid preview_limit {preview_limit!r}: must be a non-negative integer."
+            f"Invalid preview_limit {preview_limit!r}: must be an integer between 0 and 500."
         )
 
     res = ingest_file(

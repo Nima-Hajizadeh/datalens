@@ -254,9 +254,13 @@ class StatsResponse(_StrictJsonModel):
 
 
 def _safe_float(val: Any) -> Optional[float]:
-    """Convert a scalar to a finite Python float (normalizing -0.0), or None."""
+    """Convert a scalar (or 1-element NumPy array) to a finite Python float (normalizing -0.0), or None."""
     if val is None:
         return None
+    if isinstance(val, np.ndarray):
+        if val.size != 1:
+            return None
+        val = val.item()
     try:
         f = float(val)
     except (TypeError, ValueError):
@@ -1387,7 +1391,7 @@ def _run_two_sample_t(
 
     t_stat = _safe_float(res.statistic)
     p_val = _safe_float(res.pvalue)
-    df_val: Union[int, float] = int(n1 + n2 - 2) if equal_var else float(res.df)
+    df_val: Optional[Union[int, float]] = int(n1 + n2 - 2) if equal_var else _safe_float(res.df)
     ci_low = _safe_float(ci.low)
     ci_high = _safe_float(ci.high)
 
@@ -2000,7 +2004,13 @@ def _run_anova(
             diff_ij = float(tuk.meandiffs[pair_idx])
             std_pair = float(tuk.std_pairs[pair_idx])
             q_stat = abs(diff_ij) / std_pair if std_pair > 0.0 else 0.0
-            p_adj_ij = float(np.clip(tuk.pvalues[pair_idx], 0.0, 1.0))
+            p_adj_ij = _safe_float(np.clip(tuk.pvalues[pair_idx], 0.0, 1.0))
+            if p_adj_ij is None:
+                notes.append(
+                    f"Skipped Tukey HSD pair ({tuk_groups[i]}, {tuk_groups[j]}): extreme numeric values produced a non-finite p-value."
+                )
+                pair_idx += 1
+                continue
             post_hoc.append(
                 PostHocRow(
                     group_a=tuk_groups[i],
@@ -2168,39 +2178,72 @@ def _run_welch_anova(
             "Inspect constant groups or switch to the Kruskal–Wallis H test."
         )
 
-    sm_res = anova_oneway(list(arrays), use_var="unequal", welch_correction=True)
+    # Guard scale-invariant Welch ANOVA & Games-Howell against float64 variance overflow (e.g. ±1e308)
+    raw_vars = [float(np.var(arr, ddof=1)) for arr in arrays]
+    if any(not math.isfinite(v) for v in raw_vars):
+        max_mag = max(float(np.max(np.abs(a))) for a in arrays)
+        scale = max_mag if math.isfinite(max_mag) and max_mag > 0.0 else 1.0
+        calc_arrays = [a / scale for a in arrays]
+        notes.append(
+            "Rescaled extreme numeric magnitudes internally to prevent floating-point variance overflow during Welch's ANOVA."
+        )
+    else:
+        scale = 1.0
+        calc_arrays = list(arrays)
+
+    sm_res = anova_oneway(calc_arrays, use_var="unequal", welch_correction=True)
     f_stat = _safe_float(sm_res.statistic)
     p_val = _safe_float(sm_res.pvalue)
-    df_num = int(round(float(sm_res.df_num)))
-    df_denom = float(sm_res.df_denom)
+    df_num_raw = _safe_float(sm_res.df_num)
+    df_denom_raw = _safe_float(sm_res.df_denom)
+    if df_num_raw is None or df_denom_raw is None:
+        raise StatsError(
+            f"Welch's One-Way ANOVA could not compute finite degrees of freedom for {value_desc!r}. "
+            "Inspect extreme values or switch to the Kruskal–Wallis H test."
+        )
+    df_num = int(round(df_num_raw))
+    df_denom = df_denom_raw
     df_str = f"{df_num}, {df_denom:.2f}"
 
-    eta_sq, omega_sq, residuals = _compute_anova_effect_sizes(arrays)
-    ci_low, ci_high = _bootstrap_eta_squared(arrays, alpha)
+    eta_sq, omega_sq, residuals = _compute_anova_effect_sizes(calc_arrays)
+    ci_low, ci_high = _bootstrap_eta_squared(calc_arrays, alpha)
 
     # Games-Howell pairwise post-hoc (exact Welch-t + studentized_range.sf)
     post_hoc: list[PostHocRow] = []
     for i in range(k):
         for j in range(i + 1, k):
-            xi, xj = arrays[i], arrays[j]
+            xi, xj = calc_arrays[i], calc_arrays[j]
             ni, nj = len(xi), len(xj)
             vi = float(np.var(xi, ddof=1))
             vj = float(np.var(xj, ddof=1))
-            diff_ij = float(np.mean(xj) - np.mean(xi))
+            diff_scaled = float(np.mean(xj) - np.mean(xi))
+            diff_orig = float(np.mean(arrays[j]) - np.mean(arrays[i]))
             v_sum = vi / ni + vj / nj
+            if not (math.isfinite(v_sum) and v_sum > 0.0):
+                notes.append(
+                    f"Skipped Games–Howell pair ({labels[i]}, {labels[j]}): non-finite or zero pooled variance."
+                )
+                continue
             se_q = math.sqrt(0.5 * v_sum)
-            df_ij = (v_sum * v_sum) / (((vi / ni) ** 2) / (ni - 1) + ((vj / nj) ** 2) / (nj - 1))
-            q_stat = abs(diff_ij) / se_q
-            p_adj_ij = float(np.clip(stats.studentized_range.sf(q_stat, k, df_ij), 0.0, 1.0))
+            denom_df = ((vi / ni) ** 2) / (ni - 1) + ((vj / nj) ** 2) / (nj - 1)
+            df_ij = (v_sum * v_sum) / denom_df if denom_df > 0.0 else float("nan")
+            q_stat = abs(diff_scaled) / se_q if se_q > 0.0 else float("nan")
+            raw_p = float(stats.studentized_range.sf(q_stat, k, df_ij)) if math.isfinite(q_stat) and math.isfinite(df_ij) else float("nan")
+            p_adj_ij = _safe_float(np.clip(raw_p, 0.0, 1.0)) if math.isfinite(raw_p) else None
+            if p_adj_ij is None:
+                notes.append(
+                    f"Skipped Games–Howell pair ({labels[i]}, {labels[j]}): extreme numeric values produced a non-finite p-value."
+                )
+                continue
             q_crit = float(stats.studentized_range.ppf(1.0 - alpha, k, df_ij))
-            margin = q_crit * se_q
+            margin_orig = q_crit * se_q * scale
             post_hoc.append(
                 PostHocRow(
                     group_a=labels[i],
                     group_b=labels[j],
-                    diff=_safe_float(diff_ij),
-                    ci_low=_safe_float(diff_ij - margin),
-                    ci_high=_safe_float(diff_ij + margin),
+                    diff=_safe_float(diff_orig),
+                    ci_low=_safe_float(diff_orig - margin_orig),
+                    ci_high=_safe_float(diff_orig + margin_orig),
                     stat=_safe_float(q_stat),
                     p_value=None,
                     p_adj=p_adj_ij,
@@ -2209,7 +2252,7 @@ def _run_welch_anova(
             )
 
     groups_desc = [_compute_descriptives(lbl, arr) for lbl, arr in zip(labels, arrays)]
-    std_residuals = np.concatenate([(a - np.mean(a)) / np.std(a, ddof=1) for a in arrays])
+    std_residuals = np.concatenate([(a - np.mean(a)) / np.std(a, ddof=1) for a in calc_arrays])
     assumptions: list[AssumptionCheck] = [
         _shapiro_check(
             std_residuals,
@@ -2968,7 +3011,19 @@ def _run_pearson(
     res = stats.pearsonr(x, y, alternative=alternative)
     r_val = _safe_float(res.statistic)
     p_val = _safe_float(res.pvalue)
-    assert r_val is not None
+    if r_val is None or p_val is None:
+        # Pearson r is scale-invariant; retry on max-magnitude normalized copies if extreme floats overflowed.
+        sx = float(np.max(np.abs(x)))
+        sy = float(np.max(np.abs(y)))
+        if math.isfinite(sx) and sx > 0.0 and math.isfinite(sy) and sy > 0.0:
+            res = stats.pearsonr(x / sx, y / sy, alternative=alternative)
+            r_val = _safe_float(res.statistic)
+            p_val = _safe_float(res.pvalue)
+    if r_val is None:
+        raise StatsError(
+            f"Pearson correlation between {col_a!r} and {col_b!r} produced a non-finite statistic "
+            "(extreme values or near-zero variance). Inspect the columns or switch to Spearman's ρ."
+        )
     r_sq = _safe_float(r_val * r_val)
     df_val = int(n - 2)
 
@@ -3076,7 +3131,11 @@ def _run_spearman(
     res = stats.spearmanr(x, y, alternative=alternative)
     rho = _safe_float(res.statistic)
     p_val = _safe_float(res.pvalue)
-    assert rho is not None
+    if rho is None:
+        raise StatsError(
+            f"Spearman correlation between {col_a!r} and {col_b!r} produced a non-finite statistic. "
+            "Inspect the selected columns for constant or extreme values."
+        )
     rho_sq = _safe_float(rho * rho)
     df_val = int(n - 2)
 
@@ -3523,34 +3582,35 @@ def run_stats_test(
 
     col_types = _infer_column_types(df, column_types)
 
-    if test_type == "student_t":
-        return _run_two_sample_t(df, col_types, params, equal_var=True)
-    if test_type == "welch_t":
-        return _run_two_sample_t(df, col_types, params, equal_var=False)
-    if test_type == "paired_t":
-        return _run_paired_t(df, col_types, params)
-    if test_type == "mann_whitney":
-        return _run_mann_whitney(df, col_types, params)
-    if test_type == "wilcoxon":
-        return _run_wilcoxon(df, col_types, params)
-    if test_type == "anova":
-        return _run_anova(df, col_types, params)
-    if test_type == "welch_anova":
-        return _run_welch_anova(df, col_types, params)
-    if test_type == "kruskal":
-        return _run_kruskal(df, col_types, params)
-    if test_type == "chi_square":
-        return _run_chi_square(df, params)
-    if test_type == "fisher_exact":
-        return _run_fisher_exact(df, params)
-    if test_type == "pearson":
-        return _run_pearson(df, col_types, params)
-    if test_type == "spearman":
-        return _run_spearman(df, col_types, params)
-    if test_type == "batch_correlation":
-        return _run_batch_correlation(df, col_types, params)
-    if test_type == "batch_group":
-        return _run_batch_group(df, col_types, params)
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        if test_type == "student_t":
+            return _run_two_sample_t(df, col_types, params, equal_var=True)
+        if test_type == "welch_t":
+            return _run_two_sample_t(df, col_types, params, equal_var=False)
+        if test_type == "paired_t":
+            return _run_paired_t(df, col_types, params)
+        if test_type == "mann_whitney":
+            return _run_mann_whitney(df, col_types, params)
+        if test_type == "wilcoxon":
+            return _run_wilcoxon(df, col_types, params)
+        if test_type == "anova":
+            return _run_anova(df, col_types, params)
+        if test_type == "welch_anova":
+            return _run_welch_anova(df, col_types, params)
+        if test_type == "kruskal":
+            return _run_kruskal(df, col_types, params)
+        if test_type == "chi_square":
+            return _run_chi_square(df, params)
+        if test_type == "fisher_exact":
+            return _run_fisher_exact(df, params)
+        if test_type == "pearson":
+            return _run_pearson(df, col_types, params)
+        if test_type == "spearman":
+            return _run_spearman(df, col_types, params)
+        if test_type == "batch_correlation":
+            return _run_batch_correlation(df, col_types, params)
+        if test_type == "batch_group":
+            return _run_batch_group(df, col_types, params)
 
     raise StatsError(f"Unsupported statistical test type {test_type!r}.")
 

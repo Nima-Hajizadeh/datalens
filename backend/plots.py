@@ -842,6 +842,17 @@ def _apply_axis_scale(
 # ---------------------------------------------------------------------------
 
 
+def _safe_percentiles(vals: np.ndarray, qs: Sequence[float]) -> tuple[float, ...]:
+    """Compute finite percentiles without float64 span overflow on extreme values like ±1e308."""
+    with np.errstate(over="ignore", invalid="ignore"):
+        span = float(np.max(vals)) - float(np.min(vals))
+        if math.isfinite(span):
+            res = np.percentile(vals, qs)
+            return tuple(float(v) for v in res.tolist())
+        scaled = np.percentile(vals * 0.5, qs)
+        return tuple(float(v * 2.0) for v in scaled.tolist())
+
+
 def _compute_error_bar_relative(
     vals: np.ndarray,
     error_bar: str,
@@ -853,32 +864,39 @@ def _compute_error_bar_relative(
     if n == 0:
         return 0.0, 0.0, 0.0, True
 
-    if error_bar == "iqr":
-        q1, med, q3 = np.percentile(vals, [25.0, 50.0, 75.0])
-        c = float(med) if center is None else float(center)
-        err_plus = max(0.0, float(q3) - c)
-        err_minus = max(0.0, c - float(q1))
-        return c, err_plus, err_minus, False
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        if error_bar == "iqr":
+            q1, med, q3 = _safe_percentiles(vals, [25.0, 50.0, 75.0])
+            c = med if center is None else float(center)
+            if not math.isfinite(c):
+                c = 0.0
+            ep = q3 - c
+            em = c - q1
+            err_plus = max(0.0, ep) if math.isfinite(ep) else 0.0
+            err_minus = max(0.0, em) if math.isfinite(em) else 0.0
+            return c, err_plus, err_minus, False
 
-    mean_v = float(np.mean(vals))
-    c = mean_v if center is None else float(center)
-    if n < 2:
-        return c, 0.0, 0.0, True
+        mean_v = float(np.mean(vals))
+        c = mean_v if center is None else float(center)
+        if not math.isfinite(c):
+            c = 0.0
+        if n < 2:
+            return c, 0.0, 0.0, True
 
-    sd = float(np.std(vals, ddof=1))
-    if error_bar == "sd":
-        half = sd
-    elif error_bar == "sem":
-        half = sd / math.sqrt(n)
-    elif error_bar == "ci95":
-        sem = sd / math.sqrt(n)
-        t_crit = float(scipy_stats.t.ppf(0.975, df=n - 1))
-        half = t_crit * sem
-    else:  # pragma: no cover - validated upstream
-        raise PlotError(f"Unsupported error_bar {error_bar!r}.")
+        sd = float(np.std(vals, ddof=1))
+        if error_bar == "sd":
+            half = sd
+        elif error_bar == "sem":
+            half = sd / math.sqrt(n)
+        elif error_bar == "ci95":
+            sem = sd / math.sqrt(n)
+            t_crit = float(scipy_stats.t.ppf(0.975, df=n - 1))
+            half = t_crit * sem
+        else:  # pragma: no cover - validated upstream
+            raise PlotError(f"Unsupported error_bar {error_bar!r}.")
 
-    half = half if math.isfinite(half) else 0.0
-    return c, half, half, True
+        half = half if math.isfinite(half) else 0.0
+        return c, half, half, True
 
 
 def _build_plotly_error_y(
@@ -1119,16 +1137,141 @@ def _build_de_annotations(
     y_coords: np.ndarray,
     labels: list[str],
     theme: Mapping[str, Any],
+    *,
+    x_range: Optional[tuple[float, float]] = None,
+    y_range: Optional[tuple[float, float]] = None,
 ) -> list[dict[str, Any]]:
-    """Build staggered Plotly gene callout annotations for Volcano / MA plots."""
+    """Build deterministic anti-overlap Plotly gene callout annotations for Volcano / MA plots."""
+    n = len(labels)
+    if n == 0:
+        return []
+
+    xs = [float(v) for v in x_coords.tolist()]
+    ys = [float(v) for v in y_coords.tolist()]
+
+    x_min, x_max = x_range if x_range is not None else (min(xs), max(xs))
+    y_min, y_max = y_range if y_range is not None else (min(ys), max(ys))
+    # Halve before subtracting to prevent float64 overflow on extreme ranges like [-1e308, 1e308].
+    x_half_span = (x_max * 0.5) - (x_min * 0.5)
+    y_half_span = (y_max * 0.5) - (y_min * 0.5)
+    x_mid = (x_min * 0.5) + (x_max * 0.5)
+    use_zero_pivot = x_min < 0.0 < x_max
+
+    plot_w = 720.0
+    plot_h = 420.0
+    pad = 4.0
+
+    def _to_px_x(xv: float) -> float:
+        if not math.isfinite(x_half_span) or x_half_span <= 0.0:
+            return plot_w * 0.5
+        return (((xv * 0.5) - (x_min * 0.5)) / x_half_span) * plot_w
+
+    def _to_px_y(yv: float) -> float:
+        if not math.isfinite(y_half_span) or y_half_span <= 0.0:
+            return plot_h * 0.5
+        return (((y_max * 0.5) - (yv * 0.5)) / y_half_span) * plot_h
+
+    placed_boxes: list[tuple[float, float, float, float]] = []
     annotations: list[dict[str, Any]] = []
-    for idx, (xv, yv, lbl) in enumerate(zip(x_coords.tolist(), y_coords.tolist(), labels)):
-        dx = 18 if xv >= 0 else -18
-        dy = -16 - (idx % 3) * 10
+
+    for xv, yv, lbl in zip(xs, ys, labels):
+        px = _to_px_x(xv)
+        py = _to_px_y(yv)
+        box_w = max(48.0, min(160.0, len(lbl) * 6.8 + 14.0))
+        box_h = 20.0
+        half_w = box_w * 0.5 + pad
+        half_h = box_h * 0.5 + pad
+
+        pivot = 0.0 if use_zero_pivot else x_mid
+        pref = 1 if xv >= pivot else -1
+        # Deterministic rings of (ax, ay) pixel offsets prioritizing compact, legible placements.
+        candidates: tuple[tuple[int, int], ...] = (
+            (pref * 24, -22),
+            (pref * 24, 22),
+            (-pref * 24, -22),
+            (-pref * 24, 22),
+            (0, -28),
+            (0, 28),
+            (pref * 62, -26),
+            (pref * 62, 0),
+            (pref * 62, 26),
+            (-pref * 62, -26),
+            (-pref * 62, 0),
+            (-pref * 62, 26),
+            (pref * 28, -50),
+            (-pref * 28, -50),
+            (pref * 28, 50),
+            (-pref * 28, 50),
+            (pref * 98, -44),
+            (pref * 98, -14),
+            (pref * 98, 16),
+            (pref * 98, 46),
+            (-pref * 98, -44),
+            (-pref * 98, -14),
+            (-pref * 98, 16),
+            (-pref * 98, 46),
+            (0, -68),
+            (0, 68),
+            (pref * 66, -68),
+            (-pref * 66, -68),
+            (pref * 66, 68),
+            (-pref * 66, 68),
+            (pref * 136, -62),
+            (pref * 136, -24),
+            (pref * 136, 24),
+            (pref * 136, 62),
+            (-pref * 136, -62),
+            (-pref * 136, -24),
+            (-pref * 136, 24),
+            (-pref * 136, 62),
+            (pref * 102, -88),
+            (-pref * 102, -88),
+            (pref * 102, 88),
+            (-pref * 102, 88),
+        )
+
+        best_dx, best_dy = candidates[0]
+        best_box = (px + best_dx - half_w, py + best_dy - half_h, px + best_dx + half_w, py + best_dy + half_h)
+        best_cost = float("inf")
+
+        for dx, dy in candidates:
+            cx = px + dx
+            cy = py + dy
+            x0, y0, x1, y1 = cx - half_w, cy - half_h, cx + half_w, cy + half_h
+
+            overlap_area = 0.0
+            for bx0, by0, bx1, by1 in placed_boxes:
+                ox = min(x1, bx1) - max(x0, bx0)
+                if ox > 0.0:
+                    oy = min(y1, by1) - max(y0, by0)
+                    if oy > 0.0:
+                        overlap_area += ox * oy
+
+            # Soft boundary penalty keeps top/edge cluster labels inside the visible plot frame.
+            oob = 0.0
+            if x0 < 6.0:
+                oob += (6.0 - x0) * 12.0
+            if x1 > plot_w - 6.0:
+                oob += (x1 - (plot_w - 6.0)) * 12.0
+            if y0 < 6.0:
+                oob += (6.0 - y0) * 18.0
+            if y1 > plot_h - 6.0:
+                oob += (y1 - (plot_h - 6.0)) * 12.0
+
+            dist_penalty = 0.002 * float(dx * dx + dy * dy)
+            cost = overlap_area * 10.0 + oob + dist_penalty
+            if cost < best_cost:
+                best_cost = cost
+                best_dx, best_dy = dx, dy
+                best_box = (x0, y0, x1, y1)
+                if overlap_area == 0.0 and oob == 0.0:
+                    break
+
+        placed_boxes.append(best_box)
         annotations.append(
             {
-                "x": float(xv),
-                "y": float(yv),
+                "x": xv,
+                "y": yv,
                 "xref": "x",
                 "yref": "y",
                 "text": lbl,
@@ -1136,8 +1279,8 @@ def _build_de_annotations(
                 "arrowhead": 0,
                 "arrowwidth": 1,
                 "arrowcolor": theme["tick_color"],
-                "ax": dx,
-                "ay": dy,
+                "ax": int(best_dx),
+                "ay": int(best_dy),
                 "font": {"size": 10, "color": theme["font_color"]},
                 "bgcolor": theme["annotation_bgcolor"],
                 "bordercolor": theme["annotation_bordercolor"],
@@ -1649,9 +1792,25 @@ def _build_histogram(
             y_counts = [valid_rows]
             hovertexts = [f"{col_esc}: {v_min:.6g}<br>Count: {valid_rows:,}"]
         else:
-            hist_counts, bin_edges = np.histogram(vals, bins=bins)
-            centers = ((bin_edges[:-1] + bin_edges[1:]) / 2.0).tolist()
-            widths = (bin_edges[1:] - bin_edges[:-1]).tolist()
+            with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+                span = v_max - v_min
+                try:
+                    if math.isfinite(span):
+                        hist_counts, bin_edges = np.histogram(vals, bins=bins)
+                        centers = ((bin_edges[:-1] + bin_edges[1:]) / 2.0).tolist()
+                        widths = (bin_edges[1:] - bin_edges[:-1]).tolist()
+                    else:
+                        scaled = vals * 0.5
+                        hist_counts, scaled_edges = np.histogram(scaled, bins=bins)
+                        bin_edges = scaled_edges * 2.0
+                        bin_edges[0] = v_min
+                        bin_edges[-1] = v_max
+                        centers = (scaled_edges[:-1] + scaled_edges[1:]).tolist()
+                        raw_widths = (scaled_edges[1:] - scaled_edges[:-1]) * 2.0
+                        max_f = float(np.finfo(np.float64).max)
+                        widths = [float(w) if math.isfinite(float(w)) else max_f for w in raw_widths.tolist()]
+                except ValueError as exc:
+                    raise PlotError(f"Unable to compute histogram bins for '{col}': {exc}") from exc
             y_counts = [int(c) for c in hist_counts.tolist()]
             n_bins = len(y_counts)
             hovertexts = [
@@ -1792,13 +1951,13 @@ def _build_box(
                 group_arrays.append((escape_plotly_text(grp), vals))
                 plotted_rows += int(len(vals))
 
-        q1_list: list[float] = []
-        median_list: list[float] = []
-        q3_list: list[float] = []
-        lowerfence_list: list[float] = []
-        upperfence_list: list[float] = []
-        mean_list: list[float] = []
-        sd_list: list[float] = []
+        q1_list: list[Optional[float]] = []
+        median_list: list[Optional[float]] = []
+        q3_list: list[Optional[float]] = []
+        lowerfence_list: list[Optional[float]] = []
+        upperfence_list: list[Optional[float]] = []
+        mean_list: list[Optional[float]] = []
+        sd_list: list[Optional[float]] = []
         all_outliers: list[tuple[Any, float]] = []
 
         err_centers: list[float] = []
@@ -1807,27 +1966,28 @@ def _build_box(
         err_sym = True
 
         for g_idx, (grp_label_esc, g_vals) in enumerate(group_arrays):
-            q1_v, med_v, q3_v = np.percentile(g_vals, [25.0, 50.0, 75.0])
-            q1_f = float(q1_v)
-            med_f = float(med_v)
-            q3_f = float(q3_v)
-            iqr = q3_f - q1_f
-            low_bound = q1_f - 1.5 * iqr
-            high_bound = q3_f + 1.5 * iqr
+            with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+                q1_f, med_f, q3_f = _safe_percentiles(g_vals, [25.0, 50.0, 75.0])
+                iqr = q3_f - q1_f
+                low_bound = q1_f - 1.5 * iqr
+                high_bound = q3_f + 1.5 * iqr
 
-            inlier_mask = (g_vals >= low_bound) & (g_vals <= high_bound)
-            inliers = g_vals[inlier_mask]
-            lowerfence = float(inliers.min()) if len(inliers) > 0 else q1_f
-            upperfence = float(inliers.max()) if len(inliers) > 0 else q3_f
-            mean_f = float(np.mean(g_vals))
-            sd_f = float(np.std(g_vals, ddof=1)) if len(g_vals) >= 2 else 0.0
+                if math.isfinite(low_bound) and math.isfinite(high_bound):
+                    inlier_mask = (g_vals >= low_bound) & (g_vals <= high_bound)
+                else:
+                    inlier_mask = np.ones(len(g_vals), dtype=bool)
+                inliers = g_vals[inlier_mask]
+                lowerfence = float(inliers.min()) if len(inliers) > 0 else q1_f
+                upperfence = float(inliers.max()) if len(inliers) > 0 else q3_f
+                mean_f = _finite_float_or_none(np.mean(g_vals))
+                sd_f = _finite_float_or_none(np.std(g_vals, ddof=1)) if len(g_vals) >= 2 else 0.0
 
             group_labels_esc.append(grp_label_esc)
-            q1_list.append(q1_f)
-            median_list.append(med_f)
-            q3_list.append(q3_f)
-            lowerfence_list.append(lowerfence)
-            upperfence_list.append(upperfence)
+            q1_list.append(_finite_float_or_none(q1_f))
+            median_list.append(_finite_float_or_none(med_f))
+            q3_list.append(_finite_float_or_none(q3_f))
+            lowerfence_list.append(_finite_float_or_none(lowerfence))
+            upperfence_list.append(_finite_float_or_none(upperfence))
             mean_list.append(mean_f)
             sd_list.append(sd_f)
 
@@ -2573,6 +2733,8 @@ def _build_volcano(
                 neg_log10_p[labeled_local_pos],
                 labeled_texts,
                 theme,
+                x_range=(float(np.min(fc_valid)), float(np.max(fc_valid))),
+                y_range=(float(np.min(neg_log10_p)), float(np.max(neg_log10_p))),
             )
         )
 
@@ -2819,6 +2981,8 @@ def _build_ma(
                 m_valid[labeled_local_pos],
                 labeled_texts,
                 theme,
+                x_range=(float(np.min(a_valid)), float(np.max(a_valid))),
+                y_range=(float(np.min(m_valid)), float(np.max(m_valid))),
             )
         )
 
@@ -3371,49 +3535,66 @@ def _build_density(
                         (str(g), escape_plotly_text(g), vals_valid[np.asarray(buckets[g], dtype=np.intp)])
                     )
 
-        overall_min = float(vals_valid.min())
-        overall_max = float(vals_valid.max())
-        span = overall_max - overall_min
-        pad = 0.08 * span if span > 0.0 else 1.0
-        grid = np.linspace(overall_min - pad, overall_max + pad, DENSITY_GRID_POINTS)
-
-        cat_palette = theme["palette"]
-        for idx, (raw_grp_name, grp_esc, g_vals) in enumerate(group_arrays):
-            if len(g_vals) < 2 or float(np.ptp(g_vals)) == 0.0:
-                warnings_list.append(
-                    f"Skipped KDE density for '{raw_grp_name}': requires at least 2 distinct values (non-zero variance)."
-                )
-                continue
-            try:
-                kde = scipy_stats.gaussian_kde(g_vals)
-                density_vals = kde(grid)
-            except (np.linalg.LinAlgError, ValueError):
-                warnings_list.append(
-                    f"Skipped KDE density for '{raw_grp_name}': singular covariance (near-constant data)."
-                )
-                continue
-
-            if not bool(np.isfinite(density_vals).all()):
-                warnings_list.append(f"Skipped KDE density for '{raw_grp_name}': non-finite density values.")
-                continue
-
-            plotted_rows += int(len(g_vals))
-            grp_color = (
-                theme["primary"] if group_col is None else cat_palette[idx % len(cat_palette)]
+        with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+            overall_min = float(vals_valid.min())
+            overall_max = float(vals_valid.max())
+            span = overall_max - overall_min
+            pad = 0.08 * span if span > 0.0 else 1.0
+            grid_lo = overall_min - pad
+            grid_hi = overall_max + pad
+            grid_ok = (
+                math.isfinite(span)
+                and math.isfinite(grid_lo)
+                and math.isfinite(grid_hi)
+                and math.isfinite(grid_hi - grid_lo)
             )
-            traces.append(
-                {
-                    "type": "scatter",
-                    "mode": "lines",
-                    "name": grp_esc,
-                    "x": grid.tolist(),
-                    "y": density_vals.tolist(),
-                    "fill": "tozeroy",
-                    "fillcolor": _hex_to_rgba(grp_color, 0.18),
-                    "line": {"color": grp_color, "width": 2.0},
-                    "hovertemplate": f"<b>{grp_esc}</b><br>{col_esc}: %{{x:.4g}}<br>Density: %{{y:.4g}}<extra></extra>",
-                }
+            grid = np.linspace(grid_lo, grid_hi, DENSITY_GRID_POINTS) if grid_ok else None
+
+        if grid is None or not bool(np.isfinite(grid).all()):
+            warnings_list.append(
+                f"Skipped KDE density for '{col}': numeric range exceeds finite floating-point bounds for density grid."
             )
+        else:
+            cat_palette = theme["palette"]
+            for idx, (raw_grp_name, grp_esc, g_vals) in enumerate(group_arrays):
+                with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+                    g_ptp = float(np.ptp(g_vals)) if len(g_vals) >= 2 else 0.0
+                if len(g_vals) < 2 or g_ptp == 0.0:
+                    warnings_list.append(
+                        f"Skipped KDE density for '{raw_grp_name}': requires at least 2 distinct values (non-zero variance)."
+                    )
+                    continue
+                try:
+                    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+                        kde = scipy_stats.gaussian_kde(g_vals)
+                        density_vals = kde(grid)
+                except (np.linalg.LinAlgError, ValueError, FloatingPointError):
+                    warnings_list.append(
+                        f"Skipped KDE density for '{raw_grp_name}': singular covariance (near-constant data)."
+                    )
+                    continue
+
+                if not bool(np.isfinite(density_vals).all()):
+                    warnings_list.append(f"Skipped KDE density for '{raw_grp_name}': non-finite density values.")
+                    continue
+
+                plotted_rows += int(len(g_vals))
+                grp_color = (
+                    theme["primary"] if group_col is None else cat_palette[idx % len(cat_palette)]
+                )
+                traces.append(
+                    {
+                        "type": "scatter",
+                        "mode": "lines",
+                        "name": grp_esc,
+                        "x": grid.tolist(),
+                        "y": density_vals.tolist(),
+                        "fill": "tozeroy",
+                        "fillcolor": _hex_to_rgba(grp_color, 0.18),
+                        "line": {"color": grp_color, "width": 2.0},
+                        "hovertemplate": f"<b>{grp_esc}</b><br>{col_esc}: %{{x:.4g}}<br>Density: %{{y:.4g}}<extra></extra>",
+                    }
+                )
 
     xaxis = _build_axis_style(theme, col_esc)
     yaxis = _build_axis_style(theme, "Density")
@@ -3609,11 +3790,12 @@ def _build_qq(
             }
         )
     else:
-        (osm, osr), (slope, intercept, _r_val) = scipy_stats.probplot(vals, dist="norm", fit=True)
-        osm_arr = np.asarray(osm, dtype=np.float64)
-        osr_arr = np.asarray(osr, dtype=np.float64)
-        slope_f = float(slope)
-        intercept_f = float(intercept)
+        with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+            (osm, osr), (slope, intercept, _r_val) = scipy_stats.probplot(vals, dist="norm", fit=True)
+            osm_arr = np.asarray(osm, dtype=np.float64)
+            osr_arr = np.asarray(osr, dtype=np.float64)
+            slope_f = float(slope)
+            intercept_f = float(intercept)
 
         if valid_rows > QQ_MAX_POINTS:
             tail_k = 250
@@ -3648,25 +3830,33 @@ def _build_qq(
             }
         )
 
-        # Reference line y = slope * x + intercept
-        x_ref = [float(osm_arr[0]), float(osm_arr[-1])]
-        y_ref = [slope_f * x_ref[0] + intercept_f, slope_f * x_ref[1] + intercept_f]
-        traces.append(
-            {
-                "type": "scatter",
-                "mode": "lines",
-                "name": "Normal Reference Line",
-                "x": x_ref,
-                "y": y_ref,
-                "line": {"color": theme["outlier_color"], "width": 2.0, "dash": "dash"},
-                "hoverinfo": "skip",
-            }
-        )
+        # Reference line y = slope * x + intercept (guarded against overflow on extreme values)
+        with np.errstate(over="ignore", invalid="ignore"):
+            x_ref = [float(osm_arr[0]), float(osm_arr[-1])]
+            y_ref = [slope_f * x_ref[0] + intercept_f, slope_f * x_ref[1] + intercept_f]
+        if all(math.isfinite(v) for v in (*x_ref, *y_ref)):
+            traces.append(
+                {
+                    "type": "scatter",
+                    "mode": "lines",
+                    "name": "Normal Reference Line",
+                    "x": x_ref,
+                    "y": y_ref,
+                    "line": {"color": theme["outlier_color"], "width": 2.0, "dash": "dash"},
+                    "hoverinfo": "skip",
+                }
+            )
+        else:
+            warnings_list.append(
+                f"Skipped Q-Q reference line for '{col}': extreme numeric range exceeded finite floating-point bounds."
+            )
 
-        # Shapiro-Wilk normality test (guarded against n < 3 and zero variance)
+        # Shapiro-Wilk normality test (guarded against n < 3, zero variance, and extreme-value overflow)
+        with np.errstate(over="ignore", invalid="ignore"):
+            vals_ptp = float(np.ptp(vals))
         if valid_rows < 3:
             warnings_list.append("Shapiro-Wilk normality test requires at least 3 observations.")
-        elif float(np.ptp(vals)) == 0.0:
+        elif vals_ptp == 0.0:
             warnings_list.append(
                 f"All finite values in '{col}' are identical; Shapiro-Wilk normality test is undefined."
             )
@@ -3682,9 +3872,10 @@ def _build_qq(
                 shapiro_sample = vals
                 shapiro_subsampled = False
 
-            sw_res = scipy_stats.shapiro(shapiro_sample)
-            w_stat = float(sw_res.statistic)
-            sw_p = float(sw_res.pvalue)
+            with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+                sw_res = scipy_stats.shapiro(shapiro_sample)
+                w_stat = float(sw_res.statistic)
+                sw_p = float(sw_res.pvalue)
             if math.isfinite(w_stat) and math.isfinite(sw_p):
                 shapiro_info = {
                     "statistic": w_stat,
@@ -4169,42 +4360,59 @@ def _build_pca(
     pc_x = _parse_strict_int(params, "pc_x", 1, 1, max_pc_select)
     pc_y = _parse_strict_int(params, "pc_y", min(2, max_pc_select), 1, max_pc_select)
 
-    # Center and optional Z-score standardization (ddof=0)
-    X_centered = X - np.mean(X, axis=0)
-    if standardize:
-        col_std = np.std(X_centered, axis=0, ddof=0)
-        zero_std_mask = col_std == 0.0
-        if bool(zero_std_mask.any()):
-            const_cols = [selected_cols[j] for j in np.flatnonzero(zero_std_mask).tolist()]
-            warnings_list.append(
-                f"Constant feature(s) with zero variance set to 0 after standardization: {', '.join(const_cols)}."
-            )
-            safe_std = np.where(zero_std_mask, 1.0, col_std)
-            X_proc = np.where(zero_std_mask, 0.0, X_centered / safe_std)
+    # Center and optional Z-score standardization (ddof=0) with overflow guard for extreme floats
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        X_centered = X - np.mean(X, axis=0)
+        if standardize:
+            col_std = np.std(X_centered, axis=0, ddof=0)
+            if not bool(np.isfinite(X_centered).all()) or not bool(np.isfinite(col_std).all()):
+                # Pre-scale each column by its max magnitude (z-scores are strictly scale-invariant).
+                col_scale = np.max(np.abs(X), axis=0)
+                col_scale = np.where(col_scale > 0.0, col_scale, 1.0)
+                X_scaled = X / col_scale
+                X_centered = X_scaled - np.mean(X_scaled, axis=0)
+                col_std = np.std(X_centered, axis=0, ddof=0)
+            zero_std_mask = (col_std == 0.0) | (~np.isfinite(col_std))
+            if bool(zero_std_mask.any()):
+                const_cols = [selected_cols[j] for j in np.flatnonzero(zero_std_mask).tolist()]
+                warnings_list.append(
+                    f"Constant feature(s) with zero variance set to 0 after standardization: {', '.join(const_cols)}."
+                )
+                safe_std = np.where(zero_std_mask, 1.0, col_std)
+                X_proc = np.where(zero_std_mask, 0.0, X_centered / safe_std)
+            else:
+                X_proc = X_centered / col_std
         else:
-            X_proc = X_centered / col_std
-    else:
-        X_proc = X_centered
+            X_proc = X_centered
 
-    # Server-side exact SVD
-    u_mat, s_vals, vt_mat = np.linalg.svd(X_proc, full_matrices=False)
-    scores = u_mat * s_vals
+        if not bool(np.isfinite(X_proc).all()):
+            raise PlotError(
+                "PCA could not be computed because extreme numeric values overflowed floating-point bounds. "
+                "Enable Z-score standardization or filter out extreme values."
+            )
 
-    # Deterministic sign convention (largest-magnitude loading per PC is positive)
-    for k in range(n_pcs):
-        max_j = int(np.argmax(np.abs(vt_mat[k])))
-        if vt_mat[k, max_j] < 0.0:
-            vt_mat[k] *= -1.0
-            scores[:, k] *= -1.0
+        # Server-side exact SVD
+        try:
+            u_mat, s_vals, vt_mat = np.linalg.svd(X_proc, full_matrices=False)
+        except np.linalg.LinAlgError as exc:
+            raise PlotError(f"PCA SVD failed to converge: {exc}") from exc
+        scores = u_mat * s_vals
 
-    eigvals = (s_vals ** 2) / float(max(n_samples - 1, 1))
-    total_var = float(np.sum(eigvals))
-    if total_var > 0.0:
-        var_pct = (eigvals / total_var) * 100.0
-    else:
-        var_pct = np.zeros_like(eigvals)
-        warnings_list.append("All selected features have zero variance; PCA explains 0% variance.")
-    cum_pct = np.cumsum(var_pct)
+        # Deterministic sign convention (largest-magnitude loading per PC is positive)
+        for k in range(n_pcs):
+            max_j = int(np.argmax(np.abs(vt_mat[k])))
+            if vt_mat[k, max_j] < 0.0:
+                vt_mat[k] *= -1.0
+                scores[:, k] *= -1.0
+
+        eigvals = (s_vals ** 2) / float(max(n_samples - 1, 1))
+        total_var = float(np.sum(eigvals))
+        if math.isfinite(total_var) and total_var > 0.0:
+            var_pct = (eigvals / total_var) * 100.0
+        else:
+            var_pct = np.zeros_like(eigvals)
+            warnings_list.append("All selected features have zero variance; PCA explains 0% variance.")
+        cum_pct = np.cumsum(var_pct)
 
     # Companion Scree & Top-10 Loadings (B28)
     n_scree = min(n_pcs, 10)
@@ -4614,13 +4822,15 @@ def _build_clustered_heatmap(
         yaxis = _build_axis_style(theme, "", axis_type="category")
         layout = _build_base_layout(theme, xaxis, yaxis)
     else:
-        # Rank rows by variance or MAD on working scale
-        rank_input = np.log2(mat_valid + 1.0) if scaling == "log2p1" else mat_valid
-        if rank_metric == "variance":
-            scores = np.var(rank_input, axis=1, ddof=1)
-        else:
-            meds = np.median(rank_input, axis=1, keepdims=True)
-            scores = np.median(np.abs(rank_input - meds), axis=1)
+        # Rank rows by variance or MAD on working scale (guarded against extreme-value overflow)
+        with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+            rank_input = np.log2(mat_valid + 1.0) if scaling == "log2p1" else mat_valid
+            if rank_metric == "variance":
+                scores = np.var(rank_input, axis=1, ddof=1)
+            else:
+                meds = np.median(rank_input, axis=1, keepdims=True)
+                scores = np.median(np.abs(rank_input - meds), axis=1)
+            scores = np.where(np.isfinite(scores), scores, float(np.finfo(np.float64).max))
 
         k_rows = min(top_n_rows, valid_rows)
         if valid_rows > top_n_rows:
@@ -4643,40 +4853,57 @@ def _build_clustered_heatmap(
             raw_row_labels = [f"Row {int(idx) + 1}" for idx in top_df_idx.tolist()]
 
         # Scaling
-        if scaling == "row_zscore":
-            row_means = np.mean(mat_top, axis=1, keepdims=True)
-            row_stds = np.std(mat_top, axis=1, ddof=0, keepdims=True)
-            zero_rows = (row_stds[:, 0] == 0.0)
-            if bool(zero_rows.any()):
-                warnings_list.append(
-                    f"{int(zero_rows.sum()):,} constant row(s) had zero variance and were set to 0.0 after row z-scoring."
+        with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+            if scaling == "row_zscore":
+                row_means = np.mean(mat_top, axis=1, keepdims=True)
+                row_stds = np.std(mat_top, axis=1, ddof=0, keepdims=True)
+                bad_rows = (~np.isfinite(row_means[:, 0])) | (~np.isfinite(row_stds[:, 0]))
+                if bool(bad_rows.any()):
+                    # Scale overflow rows by max abs magnitude (row z-scores are scale-invariant).
+                    row_scale = np.max(np.abs(mat_top), axis=1, keepdims=True)
+                    row_scale = np.where(row_scale > 0.0, row_scale, 1.0)
+                    mat_work = np.where(bad_rows[:, None], mat_top / row_scale, mat_top)
+                    row_means = np.mean(mat_work, axis=1, keepdims=True)
+                    row_stds = np.std(mat_work, axis=1, ddof=0, keepdims=True)
+                else:
+                    mat_work = mat_top
+                zero_rows = (row_stds[:, 0] == 0.0) | (~np.isfinite(row_stds[:, 0]))
+                if bool(zero_rows.any()):
+                    warnings_list.append(
+                        f"{int(zero_rows.sum()):,} constant row(s) had zero variance and were set to 0.0 after row z-scoring."
+                    )
+                safe_stds = np.where(zero_rows[:, None], 1.0, row_stds)
+                mat_scaled = np.where(zero_rows[:, None], 0.0, (mat_work - row_means) / safe_stds)
+                colorbar_title = "Row Z-Score"
+            elif scaling == "log2p1":
+                mat_scaled = np.log2(mat_top + 1.0) + 0.0
+                colorbar_title = "log2(x + 1)"
+            else:
+                mat_scaled = mat_top
+                colorbar_title = "Value"
+
+            if not bool(np.isfinite(mat_scaled).all()):
+                raise PlotError(
+                    "Clustered heatmap matrix contains non-finite values after scaling. "
+                    "Use Row Z-Score scaling or filter out extreme values."
                 )
-            safe_stds = np.where(row_stds == 0.0, 1.0, row_stds)
-            mat_scaled = np.where(row_stds == 0.0, 0.0, (mat_top - row_means) / safe_stds)
-            colorbar_title = "Row Z-Score"
-        elif scaling == "log2p1":
-            mat_scaled = np.log2(mat_top + 1.0) + 0.0
-            colorbar_title = "log2(x + 1)"
-        else:
-            mat_scaled = mat_top
-            colorbar_title = "Value"
 
-        # Hierarchical clustering
-        if cluster_rows and k_rows >= 2:
-            row_order, dendro_row = _compute_clustering(
-                mat_scaled, metric, effective_linkage, warnings_list, "row"
-            )
-        else:
-            row_order = list(range(k_rows))
-            dendro_row = None
+            # Hierarchical clustering
+            if cluster_rows and k_rows >= 2:
+                row_order, dendro_row = _compute_clustering(
+                    mat_scaled, metric, effective_linkage, warnings_list, "row"
+                )
+            else:
+                row_order = list(range(k_rows))
+                dendro_row = None
 
-        if cluster_cols and n_cols >= 2:
-            col_order, dendro_col = _compute_clustering(
-                mat_scaled.T, metric, effective_linkage, warnings_list, "column"
-            )
-        else:
-            col_order = list(range(n_cols))
-            dendro_col = None
+            if cluster_cols and n_cols >= 2:
+                col_order, dendro_col = _compute_clustering(
+                    mat_scaled.T, metric, effective_linkage, warnings_list, "column"
+                )
+            else:
+                col_order = list(range(n_cols))
+                dendro_col = None
 
         mat_ord = mat_scaled[np.ix_(row_order, col_order)]
         row_order_labels = [raw_row_labels[i] for i in row_order]

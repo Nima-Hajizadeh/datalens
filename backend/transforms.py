@@ -520,9 +520,8 @@ def validate_and_eval_expression(df: pd.DataFrame, expr: str) -> pd.Series:
                     return l_num % r_num
                 if isinstance(node.op, ast.Pow):
                     if (
-                        isinstance(l_num, (int, float))
-                        and isinstance(r_num, (int, float))
-                        and abs(float(r_num)) > MAX_SCALAR_EXPONENT
+                        isinstance(r_num, (int, float, np.number))
+                        and (not math.isfinite(float(r_num)) or abs(float(r_num)) > MAX_SCALAR_EXPONENT)
                     ):
                         raise TransformError(
                             f"Exponent {r_num} exceeds safe limit (±{MAX_SCALAR_EXPONENT:g})."
@@ -822,8 +821,13 @@ def find_typo_clusters(
     max_unique: int = MAX_CLUSTER_UNIQUE,
 ) -> list[dict[str, Any]]:
     """Discover candidate near-duplicate categorical/text clusters via key-collision & Levenshtein."""
-    if isinstance(max_edit_distance, bool) or not isinstance(max_edit_distance, int) or max_edit_distance < 0:
-        raise TransformError("max_edit_distance must be an integer >= 0.")
+    if (
+        isinstance(max_edit_distance, bool)
+        or not isinstance(max_edit_distance, int)
+        or max_edit_distance < 0
+        or max_edit_distance > 10
+    ):
+        raise TransformError("max_edit_distance must be an integer between 0 and 10.")
     if isinstance(max_unique, bool) or not isinstance(max_unique, int) or max_unique < 2:
         raise TransformError("max_unique must be an integer >= 2.")
 
@@ -1439,20 +1443,21 @@ def _op_biotech_preset(
         out = np.full(len(arr), np.nan, dtype=np.float64)
         zero_var_groups = 0
         grp_series = work[grp_col]
-        for _, grp_idx in grp_series.groupby(grp_series, dropna=True, sort=False).groups.items():
-            pos = work.index.get_indexer(grp_idx)
-            g_arr = arr[pos]
-            g_fin_mask = np.isfinite(g_arr)
-            g_fin = g_arr[g_fin_mask]
-            if len(g_fin) < 2:
-                zero_var_groups += 1
-                continue
-            sd = float(np.std(g_fin, ddof=1))
-            if not math.isfinite(sd) or sd == 0.0:
-                zero_var_groups += 1
-                continue
-            mu = float(np.mean(g_fin))
-            out[pos[g_fin_mask]] = (g_fin - mu) / sd
+        with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+            for _, grp_idx in grp_series.groupby(grp_series, dropna=True, sort=False).groups.items():
+                pos = work.index.get_indexer(grp_idx)
+                g_arr = arr[pos]
+                g_fin_mask = np.isfinite(g_arr)
+                g_fin = g_arr[g_fin_mask]
+                if len(g_fin) < 2:
+                    zero_var_groups += 1
+                    continue
+                sd = float(np.std(g_fin, ddof=1))
+                mu = float(np.mean(g_fin))
+                if not math.isfinite(sd) or not math.isfinite(mu) or sd == 0.0:
+                    zero_var_groups += 1
+                    continue
+                out[pos[g_fin_mask]] = (g_fin - mu) / sd
         if zero_var_groups > 0:
             warnings_list.append(
                 f"Z-score on '{col}' grouped by '{grp_col}': {zero_var_groups:,} group(s) had < 2 finite values "
@@ -1469,14 +1474,15 @@ def _op_biotech_preset(
             f"Z-score on '{col}': fewer than 2 finite values available; result set to missing."
         )
     else:
-        sd = float(np.std(fin, ddof=1))
-        if not math.isfinite(sd) or sd == 0.0:
-            warnings_list.append(
-                f"Z-score on '{col}': column has zero variance (std = 0); result set to missing."
-            )
-        else:
+        with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+            sd = float(np.std(fin, ddof=1))
             mu = float(np.mean(fin))
-            out[fin_mask] = (fin - mu) / sd
+            if not math.isfinite(sd) or not math.isfinite(mu) or sd == 0.0:
+                warnings_list.append(
+                    f"Z-score on '{col}': column has zero variance or non-finite standard deviation (std = {sd}); result set to missing."
+                )
+            else:
+                out[fin_mask] = (fin - mu) / sd
     work[new_col] = out
     return work, {}, warnings_list
 

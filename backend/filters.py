@@ -596,7 +596,7 @@ def compute_column_stats(
         non_null = series.dropna()
         finite_count = int(np.isfinite(non_null.to_numpy(dtype=np.float64)).sum())
 
-        with np.errstate(invalid="ignore"):
+        with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
             min_val = serialize_scalar(non_null.min())
             q1_val = serialize_scalar(non_null.quantile(0.25))
             median_val = serialize_scalar(non_null.median())
@@ -809,11 +809,15 @@ def compute_quick_facets(
     top_values: int = 12,
 ) -> list[dict[str, Any]]:
     """Compute Datasette/OpenRefine-style quick facets for low-cardinality categorical/text columns."""
-    if isinstance(max_unique, bool) or not isinstance(max_unique, int) or max_unique < 1:
-        raise FilterError(f"Invalid max_unique {max_unique!r}: must be an integer >= 1.")
+    if isinstance(max_unique, bool) or not isinstance(max_unique, int) or max_unique < 1 or max_unique > MAX_AUTOCOMPLETE_LIMIT:
+        raise FilterError(
+            f"Invalid max_unique {max_unique!r}: must be an integer between 1 and {MAX_AUTOCOMPLETE_LIMIT}."
+        )
 
-    if isinstance(top_values, bool) or not isinstance(top_values, int) or top_values < 1:
-        raise FilterError(f"Invalid top_values {top_values!r}: must be an integer >= 1.")
+    if isinstance(top_values, bool) or not isinstance(top_values, int) or top_values < 1 or top_values > MAX_AUTOCOMPLETE_LIMIT:
+        raise FilterError(
+            f"Invalid top_values {top_values!r}: must be an integer between 1 and {MAX_AUTOCOMPLETE_LIMIT}."
+        )
 
     facets: list[dict[str, Any]] = []
     filtered_non_empty = len(df_filtered) > 0
