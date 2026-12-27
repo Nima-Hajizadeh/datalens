@@ -15,9 +15,11 @@ from backend.ingest import compute_missing_pct, serialize_scalar
 from backend.models import (
     ColumnStatsResponse,
     ColumnType,
+    FilterGroup,
     FilterRule,
     FilterState,
     QueryResponse,
+    SortSpec,
     ValueCount,
 )
 
@@ -35,6 +37,10 @@ ALLOWED_OPERATORS: dict[ColumnType, frozenset[str]] = {
 VALID_LOGICS: frozenset[str] = frozenset({"AND", "OR"})
 VALID_SORT_DIRS: frozenset[str] = frozenset({"asc", "desc"})
 VALID_PAGE_SIZES: frozenset[int] = frozenset({50, 100})
+MAX_FILTER_GROUP_DEPTH: int = 10
+MAX_VIRTUAL_LIMIT: int = 500
+MAX_AUTOCOMPLETE_LIMIT: int = 500
+MAX_PROFILE_BINS: int = 100
 
 
 class FilterError(ValueError):
@@ -113,11 +119,92 @@ def _require_non_empty_text(val: Any, column: str, operator: str) -> str:
     return val
 
 
+def _validate_rule(
+    column_types: Mapping[str, ColumnType],
+    rule: FilterRule,
+) -> None:
+    """Strictly validate a single FilterRule against column_types."""
+    if not isinstance(rule.enabled, bool):
+        raise FilterError(
+            f"Invalid 'enabled' flag {rule.enabled!r} for rule on column {rule.column!r}."
+        )
+
+    if rule.column not in column_types:
+        raise FilterError(f"Unknown filter column: {rule.column!r}.")
+
+    col_type = column_types[rule.column]
+    allowed = ALLOWED_OPERATORS.get(col_type)
+    if allowed is None:
+        raise FilterError(f"Unsupported column type {col_type!r} for column {rule.column!r}.")
+
+    if rule.operator not in allowed:
+        raise FilterError(
+            f"Operator {rule.operator!r} is not allowed for {col_type} column {rule.column!r}."
+        )
+
+    if rule.operator in ("is_null", "not_null"):
+        return
+
+    if col_type == "numeric":
+        if rule.operator == "between":
+            lower = _parse_finite_number(rule.value, rule.column, "value")
+            upper = _parse_finite_number(rule.value2, rule.column, "value2")
+            if lower > upper:
+                raise FilterError(
+                    f"'between' lower bound ({lower}) cannot exceed upper bound ({upper}) "
+                    f"for column {rule.column!r}."
+                )
+        else:
+            _parse_finite_number(rule.value, rule.column, "value")
+    else:
+        if rule.operator == "in_list":
+            _parse_in_list(rule.value, rule.column)
+        else:
+            text_val = _require_non_empty_text(rule.value, rule.column, rule.operator)
+            if rule.operator == "regex":
+                try:
+                    re.compile(text_val, re.IGNORECASE)
+                except re.error as exc:
+                    raise FilterError(
+                        f"Invalid regular expression {text_val!r} for column {rule.column!r}: {exc}"
+                    ) from exc
+
+
+def _validate_group(
+    column_types: Mapping[str, ColumnType],
+    group: FilterGroup,
+    depth: int = 1,
+) -> None:
+    """Recursively validate a FilterGroup tree, enforcing MAX_FILTER_GROUP_DEPTH."""
+    if depth > MAX_FILTER_GROUP_DEPTH:
+        raise FilterError(
+            f"Filter group nesting exceeds maximum depth of {MAX_FILTER_GROUP_DEPTH}."
+        )
+
+    if group.logic not in VALID_LOGICS:
+        raise FilterError(
+            f"Invalid filter group logic {group.logic!r}. Allowed: 'AND', 'OR'."
+        )
+
+    if not isinstance(group.enabled, bool):
+        raise FilterError(f"Invalid filter group 'enabled' flag {group.enabled!r}.")
+
+    for rule in group.rules:
+        if not isinstance(rule, FilterRule):
+            raise FilterError(f"Invalid filter rule {rule!r}: expected FilterRule.")
+        _validate_rule(column_types, rule)
+
+    for subgroup in group.groups:
+        if not isinstance(subgroup, FilterGroup):
+            raise FilterError(f"Invalid filter subgroup {subgroup!r}: expected FilterGroup.")
+        _validate_group(column_types, subgroup, depth=depth + 1)
+
+
 def validate_filter_state(
     column_types: Mapping[str, ColumnType],
     filter_state: FilterState,
 ) -> None:
-    """Strictly validate every filter rule, combination logic, and sort setting."""
+    """Strictly validate every filter rule, nested group, search, and sort setting."""
     if filter_state.logic not in VALID_LOGICS:
         raise FilterError(
             f"Invalid filter logic {filter_state.logic!r}. Allowed: 'AND', 'OR'."
@@ -131,46 +218,36 @@ def validate_filter_state(
     if filter_state.sort_by is not None and filter_state.sort_by not in column_types:
         raise FilterError(f"Unknown sort column: {filter_state.sort_by!r}.")
 
+    if filter_state.sort is not None:
+        if not isinstance(filter_state.sort, list):
+            raise FilterError("Invalid sort specification: expected a list of SortSpec items.")
+        for spec in filter_state.sort:
+            if not isinstance(spec, SortSpec):
+                raise FilterError(f"Invalid sort item {spec!r}: expected SortSpec.")
+            if spec.column not in column_types:
+                raise FilterError(f"Unknown sort column: {spec.column!r}.")
+            if spec.dir not in VALID_SORT_DIRS:
+                raise FilterError(
+                    f"Invalid sort direction {spec.dir!r}. Allowed: 'asc', 'desc'."
+                )
+
+    if filter_state.search is not None and not isinstance(filter_state.search, str):
+        raise FilterError(
+            f"Invalid global search value {filter_state.search!r}: expected a string."
+        )
+
+    if filter_state.search_columns is not None:
+        if not isinstance(filter_state.search_columns, list):
+            raise FilterError("Invalid search_columns: expected a list of column names.")
+        for col in filter_state.search_columns:
+            if not isinstance(col, str) or col not in column_types:
+                raise FilterError(f"Unknown search column: {col!r}.")
+
     for rule in filter_state.filters:
-        if rule.column not in column_types:
-            raise FilterError(f"Unknown filter column: {rule.column!r}.")
+        _validate_rule(column_types, rule)
 
-        col_type = column_types[rule.column]
-        allowed = ALLOWED_OPERATORS.get(col_type)
-        if allowed is None:
-            raise FilterError(f"Unsupported column type {col_type!r} for column {rule.column!r}.")
-
-        if rule.operator not in allowed:
-            raise FilterError(
-                f"Operator {rule.operator!r} is not allowed for {col_type} column {rule.column!r}."
-            )
-
-        if rule.operator in ("is_null", "not_null"):
-            continue
-
-        if col_type == "numeric":
-            if rule.operator == "between":
-                lower = _parse_finite_number(rule.value, rule.column, "value")
-                upper = _parse_finite_number(rule.value2, rule.column, "value2")
-                if lower > upper:
-                    raise FilterError(
-                        f"'between' lower bound ({lower}) cannot exceed upper bound ({upper}) "
-                        f"for column {rule.column!r}."
-                    )
-            else:
-                _parse_finite_number(rule.value, rule.column, "value")
-        else:
-            if rule.operator == "in_list":
-                _parse_in_list(rule.value, rule.column)
-            else:
-                text_val = _require_non_empty_text(rule.value, rule.column, rule.operator)
-                if rule.operator == "regex":
-                    try:
-                        re.compile(text_val, re.IGNORECASE)
-                    except re.error as exc:
-                        raise FilterError(
-                            f"Invalid regular expression {text_val!r} for column {rule.column!r}: {exc}"
-                        ) from exc
+    if filter_state.group is not None:
+        _validate_group(column_types, filter_state.group, depth=1)
 
 
 def _evaluate_rule(
@@ -253,31 +330,150 @@ def _evaluate_rule(
     raise FilterError(f"Unsupported text/categorical operator: {op!r}.")
 
 
+def _evaluate_group(
+    df: pd.DataFrame,
+    column_types: Mapping[str, ColumnType],
+    group: FilterGroup,
+) -> np.ndarray | None:
+    """Recursively evaluate a validated FilterGroup; return None if inactive/empty."""
+    if not group.enabled:
+        return None
+
+    masks: list[np.ndarray] = []
+    for rule in group.rules:
+        if not rule.enabled:
+            continue
+        masks.append(_evaluate_rule(df, column_types[rule.column], rule))
+
+    for subgroup in group.groups:
+        sub_mask = _evaluate_group(df, column_types, subgroup)
+        if sub_mask is not None:
+            masks.append(sub_mask)
+
+    if not masks:
+        return None
+
+    combined = masks[0].copy()
+    if group.logic == "AND":
+        for mask in masks[1:]:
+            combined &= mask
+    else:
+        for mask in masks[1:]:
+            combined |= mask
+
+    return combined
+
+
+def _evaluate_search(
+    df: pd.DataFrame,
+    column_types: Mapping[str, ColumnType],
+    query: str,
+    search_columns: list[str] | None,
+) -> np.ndarray:
+    """Evaluate case-insensitive literal global substring search across columns."""
+    n_rows = len(df)
+    combined = np.zeros(n_rows, dtype=bool)
+    if n_rows == 0:
+        return combined
+
+    target_cols = (
+        list(dict.fromkeys(search_columns))
+        if search_columns is not None
+        else [col for col in df.columns if col in column_types]
+    )
+
+    for col in target_cols:
+        if col not in df.columns:
+            raise FilterError(f"Unknown search column: {col!r}.")
+
+        series = df[col]
+        notna = series.notna().to_numpy(dtype=bool)
+        candidate_mask = (~combined) & notna
+        if not candidate_mask.any():
+            continue
+
+        col_type = column_types.get(col)
+        if col_type != "numeric" and isinstance(series.dtype, pd.StringDtype):
+            matched = series.str.contains(
+                query, case=False, regex=False, na=False
+            ).to_numpy(dtype=bool)
+            combined |= matched & notna
+        else:
+            # Convert only non-null candidate entries to string so NaN/None never match.
+            if candidate_mask.all():
+                matched = (
+                    series.astype(str)
+                    .str.contains(query, case=False, regex=False, na=False)
+                    .to_numpy(dtype=bool)
+                )
+                combined |= matched
+            else:
+                cand_idx = np.flatnonzero(candidate_mask)
+                sub_matched = (
+                    series.iloc[cand_idx]
+                    .astype(str)
+                    .str.contains(query, case=False, regex=False, na=False)
+                    .to_numpy(dtype=bool)
+                )
+                if sub_matched.any():
+                    combined[cand_idx[sub_matched]] = True
+
+        if combined.all():
+            break
+
+    return combined
+
+
 def apply_filter_state(
     df: pd.DataFrame,
     column_types: Mapping[str, ColumnType],
     filter_state: FilterState,
 ) -> pd.DataFrame:
-    """Validate and apply all filters, combination logic, and stable sorting."""
+    """Validate and apply all filters/groups, global search, and stable sorting."""
     validate_filter_state(column_types, filter_state)
 
-    if filter_state.filters:
-        masks = [
-            _evaluate_rule(df, column_types[rule.column], rule)
-            for rule in filter_state.filters
-        ]
-        combined = masks[0].copy()
-        if filter_state.logic == "AND":
-            for mask in masks[1:]:
-                combined &= mask
-        else:
-            for mask in masks[1:]:
-                combined |= mask
-        result = df.loc[combined]
+    filter_mask: np.ndarray | None = None
+    if filter_state.group is not None:
+        filter_mask = _evaluate_group(df, column_types, filter_state.group)
+    elif filter_state.filters:
+        active_rules = [rule for rule in filter_state.filters if rule.enabled]
+        if active_rules:
+            masks = [
+                _evaluate_rule(df, column_types[rule.column], rule)
+                for rule in active_rules
+            ]
+            combined = masks[0].copy()
+            if filter_state.logic == "AND":
+                for mask in masks[1:]:
+                    combined &= mask
+            else:
+                for mask in masks[1:]:
+                    combined |= mask
+            filter_mask = combined
+
+    search_mask: np.ndarray | None = None
+    if filter_state.search:
+        search_mask = _evaluate_search(
+            df, column_types, filter_state.search, filter_state.search_columns
+        )
+
+    if filter_mask is not None and search_mask is not None:
+        result = df.loc[filter_mask & search_mask]
+    elif filter_mask is not None:
+        result = df.loc[filter_mask]
+    elif search_mask is not None:
+        result = df.loc[search_mask]
     else:
         result = df.copy()
 
-    if filter_state.sort_by is not None:
+    if filter_state.sort:
+        result = result.sort_values(
+            by=[spec.column for spec in filter_state.sort],
+            ascending=[spec.dir == "asc" for spec in filter_state.sort],
+            kind="mergesort",
+            na_position="last",
+        )
+    elif filter_state.sort_by is not None:
         result = result.sort_values(
             by=filter_state.sort_by,
             ascending=(filter_state.sort_dir == "asc"),
@@ -294,23 +490,61 @@ def paginate_dataframe(
     page: int,
     page_size: int,
     column_types: Mapping[str, ColumnType],
+    offset: int | None = None,
+    limit: int | None = None,
 ) -> QueryResponse:
-    """Paginate a filtered DataFrame and serialize row cells to JSON-safe primitives."""
+    """Paginate or virtual-slice a filtered DataFrame and serialize row cells."""
     _ = column_types  # Reserved for schema-aware hooks; kept in API contract.
 
-    if isinstance(page, bool) or not isinstance(page, int) or page < 1:
-        raise FilterError(f"Invalid page {page!r}: page must be an integer >= 1.")
-
-    if isinstance(page_size, bool) or not isinstance(page_size, int) or page_size not in VALID_PAGE_SIZES:
-        raise FilterError(
-            f"Invalid page_size {page_size!r}: allowed values are {sorted(VALID_PAGE_SIZES)}."
-        )
-
     filtered_rows = int(len(df_filtered))
-    total_pages = math.ceil(filtered_rows / page_size) if filtered_rows > 0 else 0
 
-    start = (page - 1) * page_size
-    end = start + page_size
+    if offset is not None or limit is not None:
+        resolved_offset = 0 if offset is None else offset
+        resolved_limit = page_size if limit is None else limit
+
+        if (
+            isinstance(resolved_offset, bool)
+            or not isinstance(resolved_offset, int)
+            or resolved_offset < 0
+        ):
+            raise FilterError(
+                f"Invalid offset {resolved_offset!r}: offset must be an integer >= 0."
+            )
+
+        if (
+            isinstance(resolved_limit, bool)
+            or not isinstance(resolved_limit, int)
+            or resolved_limit < 1
+            or resolved_limit > MAX_VIRTUAL_LIMIT
+        ):
+            raise FilterError(
+                f"Invalid limit {resolved_limit!r}: limit must be an integer between 1 and {MAX_VIRTUAL_LIMIT}."
+            )
+
+        start = resolved_offset
+        end = resolved_offset + resolved_limit
+        resp_page = (resolved_offset // resolved_limit) + 1
+        resp_page_size = resolved_limit
+        total_pages = math.ceil(filtered_rows / resolved_limit) if filtered_rows > 0 else 0
+    else:
+        if isinstance(page, bool) or not isinstance(page, int) or page < 1:
+            raise FilterError(f"Invalid page {page!r}: page must be an integer >= 1.")
+
+        if (
+            isinstance(page_size, bool)
+            or not isinstance(page_size, int)
+            or page_size not in VALID_PAGE_SIZES
+        ):
+            raise FilterError(
+                f"Invalid page_size {page_size!r}: allowed values are {sorted(VALID_PAGE_SIZES)}."
+            )
+
+        start = (page - 1) * page_size
+        end = start + page_size
+        resp_page = page
+        resp_page_size = page_size
+        total_pages = math.ceil(filtered_rows / page_size) if filtered_rows > 0 else 0
+
     page_df = df_filtered.iloc[start:end]
 
     columns = [str(col) for col in df_filtered.columns]
@@ -323,8 +557,8 @@ def paginate_dataframe(
         columns=columns,
         filtered_rows=filtered_rows,
         total_rows=int(total_rows),
-        page=page,
-        page_size=page_size,
+        page=resp_page,
+        page_size=resp_page_size,
         total_pages=total_pages,
         rows=rows,
     )
@@ -401,3 +635,350 @@ def compute_column_stats(
         unique_count=unique_count,
         top_values=top_values,
     )
+
+
+def get_numeric_bounds(
+    df: pd.DataFrame,
+    column_types: Mapping[str, ColumnType],
+    column: str,
+) -> dict[str, Any]:
+    """Return JSON-safe finite min/max bounds and finite count for a numeric column."""
+    if column not in column_types or column not in df.columns:
+        raise FilterError(f"Unknown column: {column!r}.")
+
+    col_type = column_types[column]
+    if col_type != "numeric":
+        raise FilterError(
+            f"Numeric bounds require a 'numeric' column; {column!r} has type {col_type!r}."
+        )
+
+    series = df[column]
+    if len(series) == 0:
+        return {"column": column, "min": None, "max": None, "count": 0}
+
+    if pd.api.types.is_integer_dtype(series.dtype):
+        non_null = series.dropna()
+        count = int(len(non_null))
+        if count == 0:
+            return {"column": column, "min": None, "max": None, "count": 0}
+        return {
+            "column": column,
+            "min": serialize_scalar(non_null.min()),
+            "max": serialize_scalar(non_null.max()),
+            "count": count,
+        }
+
+    if pd.api.types.is_numeric_dtype(series.dtype):
+        arr = series.to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
+    else:
+        arr = pd.to_numeric(series, errors="coerce").to_numpy(
+            dtype=np.float64, na_value=np.nan, copy=False
+        )
+
+    finite_mask = np.isfinite(arr)
+    finite_vals = arr if finite_mask.all() else arr[finite_mask]
+    count = int(len(finite_vals))
+    if count == 0:
+        return {"column": column, "min": None, "max": None, "count": 0}
+
+    return {
+        "column": column,
+        "min": serialize_scalar(float(np.min(finite_vals))),
+        "max": serialize_scalar(float(np.max(finite_vals))),
+        "count": count,
+    }
+
+
+def get_column_autocomplete(
+    df: pd.DataFrame,
+    column_types: Mapping[str, ColumnType],
+    column: str,
+    prefix: str = "",
+    limit: int = 50,
+) -> dict[str, Any]:
+    """Return top distinct non-missing values with counts (and finite bounds for numeric cols)."""
+    if column not in column_types or column not in df.columns:
+        raise FilterError(f"Unknown column: {column!r}.")
+
+    if prefix is None:
+        prefix = ""
+    elif not isinstance(prefix, str):
+        raise FilterError(f"Invalid autocomplete prefix {prefix!r}: expected a string.")
+
+    if (
+        isinstance(limit, bool)
+        or not isinstance(limit, int)
+        or limit < 1
+        or limit > MAX_AUTOCOMPLETE_LIMIT
+    ):
+        raise FilterError(
+            f"Invalid autocomplete limit {limit!r}: must be an integer between 1 and {MAX_AUTOCOMPLETE_LIMIT}."
+        )
+
+    col_type = column_types[column]
+    series = df[column]
+
+    if col_type == "numeric":
+        bounds = get_numeric_bounds(df, column_types, column)
+        if bounds["count"] == 0:
+            return {
+                "column": column,
+                "type": col_type,
+                "values": [],
+                "total_unique": 0,
+                "truncated": False,
+                "min": None,
+                "max": None,
+                "count": 0,
+            }
+
+        if pd.api.types.is_integer_dtype(series.dtype):
+            finite_series = series.dropna()
+        else:
+            num_series = (
+                series if pd.api.types.is_numeric_dtype(series.dtype) else pd.to_numeric(series, errors="coerce")
+            )
+            arr = num_series.to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
+            finite_mask = np.isfinite(arr)
+            finite_series = (
+                num_series if finite_mask.all() else num_series.iloc[np.flatnonzero(finite_mask)]
+            )
+
+        vc = finite_series.value_counts(sort=True)
+        total_unique = int(len(vc))
+
+        if prefix:
+            idx_str = vc.index.astype("string")
+            matched = idx_str.str.contains(
+                prefix, case=False, regex=False, na=False
+            ).to_numpy(dtype=bool)
+            vc_matched = vc.iloc[np.flatnonzero(matched)]
+        else:
+            vc_matched = vc
+
+        matched_unique = int(len(vc_matched))
+        top = vc_matched.head(limit)
+        values = [
+            {"value": serialize_scalar(val), "count": int(cnt)}
+            for val, cnt in top.items()
+        ]
+        return {
+            "column": column,
+            "type": col_type,
+            "values": values,
+            "total_unique": total_unique,
+            "truncated": matched_unique > len(values),
+            "min": bounds["min"],
+            "max": bounds["max"],
+            "count": bounds["count"],
+        }
+
+    # Categorical / text columns
+    vc = series.value_counts(dropna=True, sort=True)
+    total_unique = int(len(vc))
+
+    if prefix and total_unique > 0:
+        idx_str = vc.index.astype("string")
+        matched = idx_str.str.contains(
+            prefix, case=False, regex=False, na=False
+        ).to_numpy(dtype=bool)
+        vc_matched = vc.iloc[np.flatnonzero(matched)]
+    else:
+        vc_matched = vc
+
+    matched_unique = int(len(vc_matched))
+    top = vc_matched.head(limit)
+    values = [{"value": str(val), "count": int(cnt)} for val, cnt in top.items()]
+
+    return {
+        "column": column,
+        "type": col_type,
+        "values": values,
+        "total_unique": total_unique,
+        "truncated": matched_unique > len(values),
+        "min": None,
+        "max": None,
+    }
+
+
+def compute_quick_facets(
+    df_filtered: pd.DataFrame,
+    df_base: pd.DataFrame,
+    column_types: Mapping[str, ColumnType],
+    max_unique: int = 20,
+    top_values: int = 12,
+) -> list[dict[str, Any]]:
+    """Compute Datasette/OpenRefine-style quick facets for low-cardinality categorical/text columns."""
+    if isinstance(max_unique, bool) or not isinstance(max_unique, int) or max_unique < 1:
+        raise FilterError(f"Invalid max_unique {max_unique!r}: must be an integer >= 1.")
+
+    if isinstance(top_values, bool) or not isinstance(top_values, int) or top_values < 1:
+        raise FilterError(f"Invalid top_values {top_values!r}: must be an integer >= 1.")
+
+    facets: list[dict[str, Any]] = []
+    filtered_non_empty = len(df_filtered) > 0
+
+    for col in df_base.columns:
+        col_type = column_types.get(col)
+        if col_type not in ("categorical", "text"):
+            continue
+
+        base_series = df_base[col]
+        base_unique = int(base_series.nunique(dropna=True))
+        if base_unique < 1 or base_unique > max_unique:
+            continue
+
+        base_vc = base_series.value_counts(dropna=True, sort=True)
+
+        if filtered_non_empty and col in df_filtered.columns:
+            filt_vc = df_filtered[col].value_counts(dropna=True, sort=False)
+            filt_counts = {str(val): int(cnt) for val, cnt in filt_vc.items()}
+        else:
+            filt_counts = {}
+
+        top_vc = base_vc.head(top_values)
+        values = [
+            {
+                "value": str(val),
+                "filtered_count": filt_counts.get(str(val), 0),
+                "total_count": int(cnt),
+            }
+            for val, cnt in top_vc.items()
+        ]
+
+        facets.append(
+            {
+                "column": str(col),
+                "type": col_type,
+                "unique_count": base_unique,
+                "truncated": base_unique > top_values,
+                "values": values,
+            }
+        )
+
+    return facets
+
+
+def compute_column_profiles(
+    df_filtered: pd.DataFrame,
+    column_types: Mapping[str, ColumnType],
+    bins: int = 12,
+) -> list[dict[str, Any]]:
+    """Compute fast vectorized per-column micro-profile sparklines (Rill-style)."""
+    if (
+        isinstance(bins, bool)
+        or not isinstance(bins, int)
+        or bins < 1
+        or bins > MAX_PROFILE_BINS
+    ):
+        raise FilterError(
+            f"Invalid bins {bins!r}: must be an integer between 1 and {MAX_PROFILE_BINS}."
+        )
+
+    total_rows = int(len(df_filtered))
+    profiles: list[dict[str, Any]] = []
+
+    for col in df_filtered.columns:
+        col_type = column_types.get(col)
+        if col_type is None:
+            continue
+
+        series = df_filtered[col]
+        missing_count = int(series.isna().sum())
+        missing_pct = compute_missing_pct(missing_count, total_rows)
+
+        if col_type == "numeric":
+            if total_rows == 0 or missing_count == total_rows:
+                finite_vals = np.empty(0, dtype=np.float64)
+            else:
+                if pd.api.types.is_numeric_dtype(series.dtype):
+                    arr = series.to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
+                else:
+                    arr = pd.to_numeric(series, errors="coerce").to_numpy(
+                        dtype=np.float64, na_value=np.nan, copy=False
+                    )
+                finite_mask = np.isfinite(arr)
+                finite_vals = arr if finite_mask.all() else arr[finite_mask]
+
+            n_finite = int(len(finite_vals))
+            if n_finite == 0:
+                profiles.append(
+                    {
+                        "column": str(col),
+                        "type": col_type,
+                        "missing_pct": missing_pct,
+                        "min": None,
+                        "max": None,
+                        "bins": [0] * bins,
+                        "edges": [],
+                    }
+                )
+                continue
+
+            v_min = float(np.min(finite_vals))
+            v_max = float(np.max(finite_vals))
+            min_val = serialize_scalar(v_min)
+            max_val = serialize_scalar(v_max)
+
+            if v_min == v_max:
+                bin_counts = [0] * bins
+                bin_counts[bins // 2] = n_finite
+                edges = [v_min] * (bins + 1)
+            else:
+                with np.errstate(over="ignore"):
+                    span = v_max - v_min
+                if math.isfinite(span):
+                    counts_arr, edges_arr = np.histogram(
+                        finite_vals, bins=bins, range=(v_min, v_max)
+                    )
+                    bin_counts = [int(c) for c in counts_arr]
+                    edges = [float(e) for e in edges_arr]
+                else:
+                    scaled = finite_vals * 0.5
+                    counts_arr, scaled_edges = np.histogram(
+                        scaled, bins=bins, range=(v_min * 0.5, v_max * 0.5)
+                    )
+                    bin_counts = [int(c) for c in counts_arr]
+                    edges = [float(e * 2.0) for e in scaled_edges]
+                    edges[0] = v_min
+                    edges[-1] = v_max
+
+            profiles.append(
+                {
+                    "column": str(col),
+                    "type": col_type,
+                    "missing_pct": missing_pct,
+                    "min": min_val,
+                    "max": max_val,
+                    "bins": bin_counts,
+                    "edges": edges,
+                }
+            )
+        else:
+            if total_rows == 0 or missing_count == total_rows:
+                unique_count = 0
+                top_bars: list[dict[str, Any]] = []
+            else:
+                vc = series.value_counts(dropna=True, sort=True)
+                unique_count = int(len(vc))
+                top5 = vc.head(5)
+                top_bars = [
+                    {
+                        "value": str(val),
+                        "count": int(cnt),
+                        "pct": compute_missing_pct(int(cnt), total_rows),
+                    }
+                    for val, cnt in top5.items()
+                ]
+
+            profiles.append(
+                {
+                    "column": str(col),
+                    "type": col_type,
+                    "missing_pct": missing_pct,
+                    "unique_count": unique_count,
+                    "top_bars": top_bars,
+                }
+            )
+
+    return profiles
