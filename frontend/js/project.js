@@ -24,12 +24,14 @@ import {
   getCanvasExportDimensions,
   svgDataUrlToText,
 } from "./export_media.js";
+import { restoreFilterStateFromProject } from "./filters.js";
 import {
   buildValidFilterState,
   emit,
   on,
   state,
 } from "./state.js";
+import { restoreProjectDatasets } from "./upload.js";
 
 let projectEventsBound = false;
 
@@ -125,8 +127,19 @@ export function closeCodeModal() {
   }
 }
 
+function buildApiPlotSpec() {
+  const spec = buildPlotRequestSpec();
+  if (!spec || !spec.ok) {
+    return null;
+  }
+  return {
+    chart_type: spec.chartType,
+    params: spec.params || {},
+  };
+}
+
 /** Request reproducible Python code and either copy to clipboard or inspect in #code-modal. */
-export async function generateAndShowCode({ openDialog = false, includeExtras = false } = {}) {
+export async function generateAndShowCode({ openDialog = false, includeExtras = false, silent = false } = {}) {
   if (!state.datasetId) {
     return null;
   }
@@ -139,7 +152,7 @@ export async function generateAndShowCode({ openDialog = false, includeExtras = 
     if (state.lastStatsSpec) {
       body.stats_spec = state.lastStatsSpec;
     }
-    const plotSpec = buildPlotRequestSpec();
+    const plotSpec = buildApiPlotSpec();
     if (plotSpec) {
       body.plot_spec = plotSpec;
     }
@@ -161,6 +174,10 @@ export async function generateAndShowCode({ openDialog = false, includeExtras = 
     }
     const code = String(res.data.code || "");
     state.lastGeneratedCode = code;
+
+    if (silent) {
+      return code;
+    }
 
     if (openDialog) {
       openCodeModal(code, "Reproducible Pandas Code");
@@ -194,7 +211,7 @@ export async function generateAndShowCode({ openDialog = false, includeExtras = 
 
 export async function exportPythonScript() {
   closeExportMenu();
-  const code = await generateAndShowCode({ openDialog: false, includeExtras: true });
+  const code = await generateAndShowCode({ openDialog: false, includeExtras: true, silent: true });
   if (!code) {
     return;
   }
@@ -216,7 +233,7 @@ export async function exportJupyterNotebook() {
     dataset_id: state.datasetId,
     filter_state: buildValidFilterState(),
     stats_spec: state.lastStatsSpec || null,
-    plot_spec: buildPlotRequestSpec() || null,
+    plot_spec: buildApiPlotSpec(),
   };
 
   try {
@@ -427,8 +444,13 @@ export async function loadProjectBundleFile(file) {
     const restored = res.data;
     const ui = restored.ui_state || {};
 
+    // Restore datasets first so state.datasetId and state.columns are ready before filters/chart/stats
+    await restoreProjectDatasets(restored);
     emit("project-restored", restored);
 
+    if (ui.filter_state) {
+      restoreFilterStateFromProject(ui.filter_state);
+    }
     if (ui.theme === "light" || ui.theme === "dark") {
       emit("theme-restore", ui.theme);
     }
@@ -505,12 +527,19 @@ export function bindProjectEvents() {
     btnSaveProj.addEventListener("click", () => saveProjectBundle());
   }
   const btnLoadProj = byId("btn-load-project");
+  const btnEmptyLoadProj = byId("btn-empty-load-project");
   const projInput = byId("project-file-input");
-  if (btnLoadProj && projInput) {
-    btnLoadProj.addEventListener("click", () => {
+  if (projInput) {
+    const triggerProjectPicker = () => {
       projInput.value = "";
       projInput.click();
-    });
+    };
+    if (btnLoadProj) {
+      btnLoadProj.addEventListener("click", triggerProjectPicker);
+    }
+    if (btnEmptyLoadProj) {
+      btnEmptyLoadProj.addEventListener("click", triggerProjectPicker);
+    }
     projInput.addEventListener("change", () => {
       const file = projInput.files && projInput.files[0];
       if (file) {

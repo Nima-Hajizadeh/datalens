@@ -1085,6 +1085,21 @@ function setDropOverlayVisible(visible) {
   }
 }
 
+/** Restore workspace datasets synchronously in order after POST /api/project/load (B35). */
+export async function restoreProjectDatasets(payload) {
+  datasetMetaCache.clear();
+  await refreshDatasetList();
+  const targetId =
+    (payload && payload.active_dataset_id) ||
+    (Array.isArray(state.datasets) && state.datasets.length > 0
+      ? state.datasets[0].dataset_id
+      : null);
+  if (targetId) {
+    state.datasetId = null;
+    await switchDataset(targetId);
+  }
+}
+
 export function bindUploadEvents() {
   if (uploadEventsBound) {
     return;
@@ -1218,14 +1233,5 @@ export function bindUploadEvents() {
       cacheDatasetMeta(payload.dataset);
     }
     refreshDatasetList();
-  });
-
-  on("project-restored", async (payload) => {
-    datasetMetaCache.clear();
-    await refreshDatasetList();
-    if (payload && payload.active_dataset_id) {
-      state.datasetId = null;
-      await switchDataset(payload.active_dataset_id);
-    }
   });
 }

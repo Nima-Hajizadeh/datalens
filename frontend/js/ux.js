@@ -388,14 +388,20 @@ function renderHelpContent() {
       ])
     );
   } else {
-    const presetRows = Object.entries(JOURNAL_PRESETS || {}).map(([id, p]) =>
-      el("tr", {}, [
+    const presetRows = Object.entries(JOURNAL_PRESETS || {}).map(([id, p]) => {
+      const px300 = p.px_300dpi || {};
+      const px600 = p.px_600dpi || {};
+      const w300 = Array.isArray(px300) ? px300[0] : px300.width;
+      const h300 = Array.isArray(px300) ? px300[1] : px300.height;
+      const w600 = Array.isArray(px600) ? px600[0] : px600.width;
+      const h600 = Array.isArray(px600) ? px600[1] : px600.height;
+      return el("tr", {}, [
         el("td", { text: p.label || id }),
         el("td", { className: "num", text: `${p.width_mm} \u00D7 ${p.height_mm} mm` }),
-        el("td", { className: "num", text: `${p.px_300dpi[0]}\u00D7${p.px_300dpi[1]} px` }),
-        el("td", { className: "num", text: `${p.px_600dpi[0]}\u00D7${p.px_600dpi[1]} px` }),
-      ])
-    );
+        el("td", { className: "num", text: `${w300}\u00D7${h300} px` }),
+        el("td", { className: "num", text: `${w600}\u00D7${h600} px` }),
+      ]);
+    });
     pane.appendChild(
       el("table", { className: "quality-table" }, [
         el("thead", {}, [

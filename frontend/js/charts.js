@@ -143,6 +143,7 @@ export const vizState = {
   hasRendered: false,
   isLoading: false,
   isExporting: false,
+  rawPlotPayload: null,
   lastPlotPayload: null,
   lastPlotParams: null,
   selectedPcaLoadingPc: "PC1",
@@ -1126,6 +1127,12 @@ function createTextField(config) {
 
   input.addEventListener("input", () => config.onInput(input.value));
   input.addEventListener("change", () => config.onCommit(input.value));
+  input.addEventListener("keydown", (evt) => {
+    if (evt.key === "Enter") {
+      evt.preventDefault();
+      config.onCommit(input.value);
+    }
+  });
 
   field.appendChild(lbl);
   field.appendChild(input);
@@ -2990,6 +2997,116 @@ function clearCompanionViews() {
   }
 }
 
+function applyAppSurfaceTheme(rawPayload) {
+  if (!rawPayload) {
+    return null;
+  }
+  const adapted = deepCloneJson(rawPayload);
+  if (vizState.pubMode || state.theme !== "light") {
+    return adapted;
+  }
+
+  const fg = "#0F172A";
+  const tickColor = "#334155";
+  const gridColor = "#E2E8F0";
+  const lineColor = "#CBD5E1";
+  const layout = adapted.layout || {};
+
+  layout.paper_bgcolor = "#FFFFFF";
+  layout.plot_bgcolor = "#F8FAFC";
+  layout.font = Object.assign({}, layout.font || {}, { color: fg });
+
+  if (layout.title && typeof layout.title === "object") {
+    layout.title.font = Object.assign({}, layout.title.font || {}, { color: fg });
+  }
+
+  for (const [k, v] of Object.entries(layout)) {
+    if ((k.startsWith("xaxis") || k.startsWith("yaxis")) && v && typeof v === "object") {
+      v.tickfont = Object.assign({}, v.tickfont || {}, { color: tickColor });
+      v.linecolor = lineColor;
+      v.gridcolor = gridColor;
+      v.zerolinecolor = lineColor;
+      if (v.title && typeof v.title === "object") {
+        v.title.font = Object.assign({}, v.title.font || {}, { color: fg });
+      }
+    }
+  }
+
+  if (layout.legend && typeof layout.legend === "object") {
+    layout.legend.font = Object.assign({}, layout.legend.font || {}, { color: fg });
+    layout.legend.bgcolor = "rgba(255, 255, 255, 0.90)";
+    layout.legend.bordercolor = lineColor;
+  }
+
+  if (Array.isArray(layout.annotations)) {
+    for (const ann of layout.annotations) {
+      if (!ann || typeof ann !== "object") continue;
+      if (ann.font && typeof ann.font === "object") {
+        const c = String(ann.font.color || "").toLowerCase();
+        if (!c || c === "#f4f4f5" || c === "#e4e4e7" || c === "#ffffff" || c === "#94a3b8") {
+          ann.font.color = fg;
+        }
+      } else {
+        ann.font = { color: fg };
+      }
+      if (typeof ann.bgcolor === "string" && ann.bgcolor.includes("22, 22, 26")) {
+        ann.bgcolor = "rgba(255, 255, 255, 0.92)";
+        ann.bordercolor = lineColor;
+      }
+    }
+  }
+
+  if (layout.coloraxis && typeof layout.coloraxis === "object" && layout.coloraxis.colorbar) {
+    layout.coloraxis.colorbar.tickfont = Object.assign(
+      {},
+      layout.coloraxis.colorbar.tickfont || {},
+      { color: tickColor }
+    );
+    if (layout.coloraxis.colorbar.title && typeof layout.coloraxis.colorbar.title === "object") {
+      layout.coloraxis.colorbar.title.font = Object.assign(
+        {},
+        layout.coloraxis.colorbar.title.font || {},
+        { color: fg }
+      );
+    }
+  }
+
+  if (Array.isArray(adapted.traces)) {
+    for (const tr of adapted.traces) {
+      if (!tr || typeof tr !== "object") continue;
+      if (tr.colorbar && typeof tr.colorbar === "object") {
+        tr.colorbar.tickfont = Object.assign({}, tr.colorbar.tickfont || {}, { color: tickColor });
+        if (tr.colorbar.title && typeof tr.colorbar.title === "object") {
+          tr.colorbar.title.font = Object.assign({}, tr.colorbar.title.font || {}, { color: fg });
+        }
+      }
+      if (tr.marker && tr.marker.colorbar && typeof tr.marker.colorbar === "object") {
+        tr.marker.colorbar.tickfont = Object.assign(
+          {},
+          tr.marker.colorbar.tickfont || {},
+          { color: tickColor }
+        );
+        if (tr.marker.colorbar.title && typeof tr.marker.colorbar.title === "object") {
+          tr.marker.colorbar.title.font = Object.assign(
+            {},
+            tr.marker.colorbar.title.font || {},
+            { color: fg }
+          );
+        }
+      }
+      if (tr.textfont && typeof tr.textfont === "object") {
+        const tc = String(tr.textfont.color || "").toLowerCase();
+        if (tc === "#f4f4f5" || tc === "#e4e4e7" || tc === "#ffffff") {
+          tr.textfont.color = fg;
+        }
+      }
+    }
+  }
+
+  adapted.layout = layout;
+  return adapted;
+}
+
 function renderPcaCompanionViews(pcaDetails) {
   clearCompanionViews();
   if (!dom.vizCompanionPanel || !window.Plotly || !pcaDetails || !pcaDetails.scree) {
@@ -2997,13 +3114,14 @@ function renderPcaCompanionViews(pcaDetails) {
   }
 
   const pubMode = vizState.pubMode;
-  const bg = pubMode ? "#FFFFFF" : "#16161A";
-  const plotBg = pubMode ? "#FFFFFF" : "#0D0D0F";
-  const fg = pubMode ? "#000000" : "#F4F4F5";
-  const tickColor = pubMode ? "#000000" : "#94A3B8";
-  const gridColor = pubMode ? "#E5E7EB" : "#26262C";
-  const primary = pubMode ? "#0072B2" : "#3B82F6";
-  const accent = pubMode ? "#D55E00" : "#F59E0B";
+  const lightSurface = pubMode || state.theme === "light";
+  const bg = lightSurface ? "#FFFFFF" : "#16161A";
+  const plotBg = pubMode ? "#FFFFFF" : lightSurface ? "#F8FAFC" : "#0D0D0F";
+  const fg = pubMode ? "#000000" : lightSurface ? "#0F172A" : "#F4F4F5";
+  const tickColor = pubMode ? "#000000" : lightSurface ? "#334155" : "#94A3B8";
+  const gridColor = lightSurface ? "#E2E8F0" : "#26262C";
+  const primary = lightSurface ? "#0072B2" : "#3B82F6";
+  const accent = lightSurface ? "#D55E00" : "#F59E0B";
 
   const grid = document.createElement("div");
   grid.className = "viz-companion-grid";
@@ -3543,16 +3661,17 @@ export async function requestPlot() {
       return;
     }
 
-    const storedPayload = {
+    const rawPayload = {
       chartType: spec.chartType,
       traces: deepCloneJson(traces),
       layout: deepCloneJson(layout),
       counts: deepCloneJson(counts),
       warnings: warnings.slice(),
     };
+    const displayPayload = applyAppSurfaceTheme(rawPayload);
 
-    const plotTraces = deepCloneJson(traces);
-    const plotLayout = deepCloneJson(layout);
+    const plotTraces = deepCloneJson(displayPayload.traces);
+    const plotLayout = deepCloneJson(displayPayload.layout);
     plotLayout.autosize = true;
 
     purgePlotlyNode(dom.vizCanvas);
@@ -3579,7 +3698,8 @@ export async function requestPlot() {
       clearCompanionViews();
     }
 
-    vizState.lastPlotPayload = storedPayload;
+    vizState.rawPlotPayload = rawPayload;
+    vizState.lastPlotPayload = displayPayload;
     vizState.lastPlotParams = deepCloneJson(spec.params);
     vizState.dirty = false;
     vizState.hasRendered = true;
@@ -3588,6 +3708,7 @@ export async function requestPlot() {
     if (ticket !== vizRenderSeq) {
       return;
     }
+    vizState.rawPlotPayload = null;
     vizState.lastPlotPayload = null;
     vizState.lastPlotParams = null;
     renderVizWarnings([]);
@@ -3913,6 +4034,7 @@ export function onDatasetLoaded() {
   clearCompanionViews();
   clearBrushSelection(false);
 
+  vizState.rawPlotPayload = null;
   vizState.lastPlotPayload = null;
   vizState.lastPlotParams = null;
   vizState.isLoading = false;
@@ -4040,6 +4162,30 @@ export function initCharts() {
   });
   on("layout-resized", onLayoutResized);
   on("chart-restore", applyChartConfig);
+  on("theme-changed", async () => {
+    if (vizState.pubMode || !vizState.rawPlotPayload) {
+      return;
+    }
+    const adapted = applyAppSurfaceTheme(vizState.rawPlotPayload);
+    vizState.lastPlotPayload = adapted;
+    if (
+      state.activeTab === "visualize" &&
+      window.Plotly &&
+      dom.vizCanvas &&
+      dom.vizCanvas.classList.contains("js-plotly-plot")
+    ) {
+      const plotLayout = deepCloneJson(adapted.layout);
+      plotLayout.autosize = true;
+      await window.Plotly.react(dom.vizCanvas, deepCloneJson(adapted.traces), plotLayout, {
+        responsive: true,
+        displaylogo: false,
+        modeBarButtonsToRemove: ["sendDataToCloud"],
+      });
+      if (adapted.chartType === "pca" && adapted.counts && adapted.counts.pca_details) {
+        renderPcaCompanionViews(adapted.counts.pca_details);
+      }
+    }
+  });
 
   applyPubModeCanvasStyle();
   renderAdvancedStudioPanel();

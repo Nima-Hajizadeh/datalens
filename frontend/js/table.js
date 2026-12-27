@@ -1152,7 +1152,11 @@ function renderVirtualBody(visibleEntries) {
   if (!tableBody) {
     return;
   }
-  clearChildren(tableBody);
+
+  // Read scroll geometry BEFORE mutating DOM so Chromium never reflows an empty
+  // tbody and clamps scroll.scrollTop back to 0.
+  const scrollTop = scroll ? scroll.scrollTop : 0;
+  const viewH = scroll && scroll.clientHeight > 0 ? scroll.clientHeight : 520;
 
   const totalFiltered = state.filteredRows;
   if (totalFiltered === 0) {
@@ -1164,13 +1168,11 @@ function renderVirtualBody(visibleEntries) {
           ? "Dataset contains 0 rows."
           : "No rows match the active filters.",
     });
-    tableBody.appendChild(el("tr", {}, [td]));
+    tableBody.replaceChildren(el("tr", {}, [td]));
     updatePaginationControls();
     return;
   }
 
-  const scrollTop = scroll ? scroll.scrollTop : 0;
-  const viewH = scroll && scroll.clientHeight > 0 ? scroll.clientHeight : 520;
   const firstVisible = Math.max(0, Math.floor(scrollTop / VIRTUAL_ROW_HEIGHT) - VIRTUAL_OVERSCAN);
   const visibleCount = Math.min(
     VIRTUAL_MAX_DOM_ROWS,
@@ -1231,7 +1233,7 @@ function renderVirtualBody(visibleEntries) {
     );
   }
 
-  tableBody.appendChild(fragment);
+  tableBody.replaceChildren(fragment);
   applyPinnedOffsets();
   updatePaginationControls();
 
@@ -1344,7 +1346,14 @@ async function fetchVirtualChunk(chunkIndex) {
     }
 
     updateRowBadge();
-    renderTable();
+    if (chunkIndex === 0) {
+      renderTable();
+    } else {
+      const visibleEntries = getOrderedVisibleEntries();
+      if (visibleEntries.length > 0) {
+        renderVirtualBody(visibleEntries);
+      }
+    }
   } catch (err) {
     if (!(err instanceof ApiError && err.handled)) {
       showError(err && err.message ? err.message : "Failed to load virtual table window.");

@@ -1605,6 +1605,75 @@ export function applyBrushFilter(payload) {
   });
 }
 
+// === Project Bundle FilterState Restore (B35) ===
+
+export function restoreFilterStateFromProject(filterState) {
+  if (!filterState || typeof filterState !== "object" || !state.datasetId) {
+    return;
+  }
+
+  const rootGroupObj =
+    filterState.group && typeof filterState.group === "object"
+      ? filterState.group
+      : {
+          logic: filterState.logic === "OR" ? "OR" : "AND",
+          enabled: true,
+          rules: Array.isArray(filterState.filters) ? filterState.filters : [],
+          groups: [],
+        };
+
+  const filterValidNode = (groupObj) => {
+    const validRules = (Array.isArray(groupObj.rules) ? groupObj.rules : [])
+      .filter((r) => r && typeof r.column === "string" && state.columnMap.has(r.column))
+      .map(normalizeLoadedRule);
+    const validGroups = (Array.isArray(groupObj.groups) ? groupObj.groups : [])
+      .filter((g) => g && typeof g === "object")
+      .map(filterValidNode);
+    return {
+      id: nextId(),
+      logic: groupObj.logic === "OR" ? "OR" : "AND",
+      enabled: groupObj.enabled !== false,
+      rules: validRules,
+      groups: validGroups,
+    };
+  };
+
+  state.filterGroup = filterValidNode(rootGroupObj);
+  syncFlatFiltersFromGroup();
+
+  if (Array.isArray(filterState.sort) && filterState.sort.length > 0) {
+    state.sort = filterState.sort
+      .filter((s) => s && typeof s.column === "string" && state.columnMap.has(s.column))
+      .map((s) => ({ column: s.column, dir: s.dir === "desc" ? "desc" : "asc" }));
+  } else if (filterState.sort_by && state.columnMap.has(filterState.sort_by)) {
+    state.sort = [
+      {
+        column: filterState.sort_by,
+        dir: filterState.sort_dir === "desc" ? "desc" : "asc",
+      },
+    ];
+  } else {
+    state.sort = [];
+  }
+  syncSortCompat();
+
+  state.globalSearch = typeof filterState.search === "string" ? filterState.search : "";
+  state.searchVisibleOnly = Array.isArray(filterState.search_columns);
+  const searchInput = byId("table-global-search");
+  if (searchInput) {
+    searchInput.value = state.globalSearch;
+  }
+  const visibleOnlyToggle = byId("search-visible-only");
+  if (visibleOnlyToggle) {
+    visibleOnlyToggle.checked = state.searchVisibleOnly;
+  }
+
+  updateLogicButtons();
+  renderFilterList();
+  renderQuickFacets();
+  flushFilterRefreshNow();
+}
+
 // === Event Wiring ===
 
 let filterEventsBound = false;
