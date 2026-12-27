@@ -1,19 +1,35 @@
+# DataLens v2 added runtime dependencies (all permissive licenses):
+# - openpyxl==3.1.5 (MIT): Excel .xlsx workbook sheet inspection & import
+# - pyarrow==27.0.0 (Apache-2.0): Parquet I/O & fast columnar processing
+# - scipy==1.17.1 (BSD-3-Clause): Reference inferential statistics, KDE, Q-Q & hierarchical clustering
+# - statsmodels==0.15.0 (BSD-3-Clause): Tukey HSD post-hoc, multiple-testing corrections & stats verification
 annotated-doc==0.0.7
 annotated-types==0.8.0
 anyio==4.16.0
 click==8.5.1
+et_xmlfile==2.0.0
 fastapi==0.168.5
+formulaic==1.2.2
 h11==0.16.0
 idna==3.22
+interface_meta==2.0.1
+narwhals==2.31.0
 numpy==2.4.6
+openpyxl==3.1.5
 opentelemetry-api==1.46.2
+packaging==26.4
 pandas==3.1.2
+patsy==1.0.3
+pyarrow==27.0.0
 pydantic==2.14.4
 pydantic_core==2.50.5
 python-dateutil==4.0.0
 python-multipart==0.0.37
+scipy==1.17.1
 starlette==1.11.2
+statsmodels==0.15.0
 typing-inspection==0.4.5
 typing_extensions==4.16.0
 tzdata==2026.6
 uvicorn==0.58.0
+wrapt==2.5.2
