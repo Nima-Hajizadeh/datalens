@@ -9,6 +9,8 @@ from typing import Any, Optional
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
+import pyarrow.compute as pc
 from scipy import stats as scipy_stats
 from scipy.cluster import hierarchy as sch
 from scipy.spatial.distance import pdist
@@ -840,6 +842,48 @@ def _apply_axis_scale(
 # ---------------------------------------------------------------------------
 # Statistical, Error-Bar, Downsampling, and DE Helpers
 # ---------------------------------------------------------------------------
+
+
+def _partition_values_by_top_groups(
+    group_series: pd.Series,
+    vals: np.ndarray,
+    top_groups: Sequence[Any],
+) -> list[tuple[Any, np.ndarray]]:
+    """Partition numeric values by ordered top_groups in C++ (PyArrow) or vectorized Pandas (stable order)."""
+    if not top_groups or len(vals) == 0:
+        return []
+
+    pa_arr = getattr(group_series.array, "_pa_array", None)
+    if pa_arr is not None and all(isinstance(g, str) for g in top_groups):
+        if len(top_groups) <= 6:
+            out_fast: list[tuple[Any, np.ndarray]] = []
+            for grp in top_groups:
+                mask = pc.fill_null(pc.equal(pa_arr, grp), False).to_numpy(zero_copy_only=False)
+                if bool(mask.any()):
+                    out_fast.append((grp, vals[mask]))
+            return out_fast
+        codes_pa = pc.fill_null(
+            pc.index_in(pa_arr, value_set=pa.array(list(top_groups), type=pa.string())),
+            -1,
+        )
+        codes = codes_pa.to_numpy(zero_copy_only=False)
+    else:
+        codes = pd.Index(top_groups).get_indexer(group_series)
+
+    valid_pos = np.flatnonzero(codes >= 0)
+    if len(valid_pos) == 0:
+        return []
+    valid_codes = codes[valid_pos]
+    order = np.argsort(valid_codes, kind="mergesort")
+    sorted_pos = valid_pos[order]
+    counts = np.bincount(valid_codes, minlength=len(top_groups))
+    out: list[tuple[Any, np.ndarray]] = []
+    start = 0
+    for grp, cnt in zip(top_groups, counts.tolist()):
+        if cnt > 0:
+            out.append((grp, vals[sorted_pos[start : start + cnt]]))
+            start += cnt
+    return out
 
 
 def _safe_percentiles(vals: np.ndarray, qs: Sequence[float]) -> tuple[float, ...]:
@@ -1936,18 +1980,7 @@ def _build_box(
                 top_groups = vc.index.tolist()
 
             groups_shown = len(top_groups)
-            x_arr = x_valid.to_numpy(dtype=object)
-            group_positions: dict[Any, list[int]] = {grp: [] for grp in top_groups}
-            for pos, val in enumerate(x_arr.tolist()):
-                bucket = group_positions.get(val)
-                if bucket is not None:
-                    bucket.append(pos)
-
-            for grp in top_groups:
-                pos_list = group_positions[grp]
-                if not pos_list:
-                    continue
-                vals = y_valid[np.asarray(pos_list, dtype=np.intp)]
+            for grp, vals in _partition_values_by_top_groups(x_valid, y_valid, top_groups):
                 group_arrays.append((escape_plotly_text(grp), vals))
                 plotted_rows += int(len(vals))
 
@@ -3096,19 +3129,8 @@ def _build_violin(
             else:
                 top_groups = vc.index.tolist()
             groups_shown = len(top_groups)
-
-            x_arr = x_valid.to_numpy(dtype=object)
-            group_positions: dict[Any, list[int]] = {grp: [] for grp in top_groups}
-            for pos, val in enumerate(x_arr.tolist()):
-                bucket = group_positions.get(val)
-                if bucket is not None:
-                    bucket.append(pos)
-            for grp in top_groups:
-                pos_list = group_positions[grp]
-                if pos_list:
-                    group_arrays.append(
-                        (escape_plotly_text(grp), y_valid[np.asarray(pos_list, dtype=np.intp)])
-                    )
+            for grp, vals in _partition_values_by_top_groups(x_valid, y_valid, top_groups):
+                group_arrays.append((escape_plotly_text(grp), vals))
 
         rng = np.random.default_rng(RANDOM_SEED)
         cat_palette = theme["palette"]
@@ -3522,18 +3544,8 @@ def _build_density(
             else:
                 top_groups = vc.index.tolist()
             groups_shown = len(top_groups)
-
-            g_arr = g_series.to_numpy(dtype=object)
-            buckets: dict[Any, list[int]] = {g: [] for g in top_groups}
-            for pos, gv in enumerate(g_arr.tolist()):
-                b = buckets.get(gv)
-                if b is not None:
-                    b.append(pos)
-            for g in top_groups:
-                if buckets[g]:
-                    group_arrays.append(
-                        (str(g), escape_plotly_text(g), vals_valid[np.asarray(buckets[g], dtype=np.intp)])
-                    )
+            for g, vals in _partition_values_by_top_groups(g_series, vals_valid, top_groups):
+                group_arrays.append((str(g), escape_plotly_text(g), vals))
 
         with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
             overall_min = float(vals_valid.min())
@@ -3672,18 +3684,8 @@ def _build_ecdf(
             else:
                 top_groups = vc.index.tolist()
             groups_shown = len(top_groups)
-
-            g_arr = g_series.to_numpy(dtype=object)
-            buckets: dict[Any, list[int]] = {g: [] for g in top_groups}
-            for pos, gv in enumerate(g_arr.tolist()):
-                b = buckets.get(gv)
-                if b is not None:
-                    b.append(pos)
-            for g in top_groups:
-                if buckets[g]:
-                    group_arrays.append(
-                        (escape_plotly_text(g), vals_valid[np.asarray(buckets[g], dtype=np.intp)])
-                    )
+            for g, vals in _partition_values_by_top_groups(g_series, vals_valid, top_groups):
+                group_arrays.append((escape_plotly_text(g), vals))
 
         cat_palette = theme["palette"]
         for idx, (grp_esc, g_vals) in enumerate(group_arrays):

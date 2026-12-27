@@ -22,6 +22,8 @@ import numpy as np
 import openpyxl
 import pandas as pd
 import pyarrow
+import pyarrow as pa
+import pyarrow.compute as pc
 from openpyxl.utils.exceptions import InvalidFileException
 
 from backend.models import ColumnMeta, ColumnType, FileFormat, ImportPreviewResponse
@@ -38,7 +40,9 @@ ALLOWED_COLUMN_TYPES: frozenset[str] = frozenset({"numeric", "categorical", "tex
 _ALLOWED_DELIMITERS = (",", "\t", ";")
 # Matches stripped strings that are either leading-zero whole numbers (e.g., 007, 00, -007)
 # or integers with more than 15 digits (e.g., 16+ digit IDs). Allows "0", "-0", "0.5".
-_PRESERVE_TEXT_RE = re.compile(r"^\s*[+-]?(?:0[0-9]+|[0-9]{16,})\s*$")
+# Uses ASCII character classes so PyArrow/RE2 evaluates vectorized in C++ without Python fallback.
+_PRESERVE_TEXT_PATTERN: str = r"^[ \t\r\n\f\v]*[+-]?(?:0[0-9]+|[0-9]{16,})[ \t\r\n\f\v]*$"
+_PRESERVE_TEXT_RE = re.compile(_PRESERVE_TEXT_PATTERN)
 _JS_MAX_SAFE_INT = 2**53
 _INT16_THRESHOLD = 10**15
 _SAFE_SUFFIX_RE = re.compile(r"[^A-Za-z0-9.]+")
@@ -506,10 +510,45 @@ def _build_column_series_from_cells(raw_values: list[Any]) -> pd.Series:
     return pd.Series(str_vals, dtype="str")
 
 
+def _try_fast_arrow_numeric(
+    series: pd.Series,
+    missing_count: int,
+    non_null_count: int,
+) -> Optional[pd.Series]:
+    """Try fast C++ PyArrow numeric cast (int64/float64); return None if fallback to pandas is needed."""
+    arr = series.array
+    pa_arr = getattr(arr, "_pa_array", None)
+    if pa_arr is None:
+        return None
+    # Probe first 32 non-null values first so clearly non-numeric columns skip full conversion.
+    sample = series.dropna().iloc[:32]
+    if len(sample) > 0:
+        sample_num = pd.to_numeric(sample, errors="coerce")
+        if int(sample_num.notna().sum()) < len(sample):
+            return None
+        # Try exact int64 first when no missing values and sample looks purely integral.
+        if missing_count == 0 and pd.api.types.is_integer_dtype(sample_num.dtype):
+            try:
+                int_vals = pc.cast(pa_arr, pa.int64()).to_numpy(zero_copy_only=False)
+                if len(int_vals) == len(series):
+                    return pd.Series(int_vals, index=series.index, dtype=np.int64)
+            except (pa.ArrowInvalid, pa.ArrowNotImplementedError, ValueError):
+                pass
+    try:
+        flt_vals = pc.cast(pa_arr, pa.float64()).to_numpy(zero_copy_only=False)
+    except (pa.ArrowInvalid, pa.ArrowNotImplementedError, ValueError):
+        return None
+    converted = pd.Series(flt_vals, index=series.index, dtype=np.float64)
+    if int(converted.notna().sum()) == non_null_count:
+        return converted
+    return None
+
+
 def infer_dataframe_schema(
     df: pd.DataFrame,
     *,
     type_overrides: Optional[Mapping[str, ColumnType]] = None,
+    _missing_tokens_applied: bool = False,
 ) -> tuple[
     pd.DataFrame,
     list[ColumnMeta],
@@ -593,10 +632,11 @@ def infer_dataframe_schema(
                 # Normalize PyArrow string dtype and map exact MISSING_TOKENS to missing
                 if isinstance(dtype, pd.ArrowDtype):
                     df[col] = series.astype("str")
-                cur = df[col]
-                token_mask = cur.isin(_MISSING_TOKENS_SET)
-                if bool(token_mask.any()):
-                    df[col] = cur.mask(token_mask, np.nan)
+                if not _missing_tokens_applied:
+                    cur = df[col]
+                    token_mask = cur.isin(_MISSING_TOKENS_SET)
+                    if bool(token_mask.any()):
+                        df[col] = cur.mask(token_mask, np.nan)
 
             series = df[col]
             missing_count = int(series.isna().sum())
@@ -605,18 +645,33 @@ def infer_dataframe_schema(
             if non_null_count == 0:
                 col_type = "categorical"
                 unique_count = 0
-            elif bool(series.str.fullmatch(_PRESERVE_TEXT_RE, na=False).any()):
+            elif bool(series.str.contains(_PRESERVE_TEXT_PATTERN, regex=True, na=False).any()):
                 col_type = "text"
                 unique_count = int(series.nunique(dropna=True))
             else:
-                converted = pd.to_numeric(series, errors="coerce")
-                if int(converted.notna().sum()) == non_null_count:
-                    df[col] = converted
+                fast_num = _try_fast_arrow_numeric(series, missing_count, non_null_count)
+                if fast_num is not None:
+                    df[col] = fast_num
                     col_type = "numeric"
-                    unique_count = int(converted.nunique(dropna=True))
+                    unique_count = int(fast_num.nunique(dropna=True))
                 else:
-                    unique_count = int(series.nunique(dropna=True))
-                    col_type = "categorical" if unique_count <= CATEGORICAL_MAX_UNIQUE else "text"
+                    # Fast reject via 32-row probe before scanning huge non-numeric columns
+                    sample = series.dropna().iloc[:32]
+                    sample_ok = len(sample) == 0 or int(
+                        pd.to_numeric(sample, errors="coerce").notna().sum()
+                    ) == len(sample)
+                    if sample_ok:
+                        converted = pd.to_numeric(series, errors="coerce")
+                        if int(converted.notna().sum()) == non_null_count:
+                            df[col] = converted
+                            col_type = "numeric"
+                            unique_count = int(converted.nunique(dropna=True))
+                        else:
+                            unique_count = int(series.nunique(dropna=True))
+                            col_type = "categorical" if unique_count <= CATEGORICAL_MAX_UNIQUE else "text"
+                    else:
+                        unique_count = int(series.nunique(dropna=True))
+                        col_type = "categorical" if unique_count <= CATEGORICAL_MAX_UNIQUE else "text"
 
         # Apply explicit type override if requested for this column
         if col in validated_overrides:
@@ -751,17 +806,33 @@ def _ingest_delimited_bytes(
 
     raw_headers = _read_raw_header(raw_bytes, encoding, delimiter)
 
-    try:
-        df = pd.read_csv(
-            io.BytesIO(raw_bytes),
-            sep=delimiter,
-            encoding=encoding,
-            dtype=str,
-            keep_default_na=False,
-            na_values=MISSING_TOKENS,
-        )
-    except (pd.errors.EmptyDataError, pd.errors.ParserError, UnicodeDecodeError, ValueError) as exc:
-        raise IngestError(f"Failed to parse delimited file: {exc}") from exc
+    df: Optional[pd.DataFrame] = None
+    if encoding in ("utf-8", "utf-8-sig", "latin-1") and len(raw_bytes) >= 4096:
+        try:
+            df = pd.read_csv(
+                io.BytesIO(raw_bytes),
+                sep=delimiter,
+                encoding=encoding,
+                dtype=str,
+                keep_default_na=False,
+                na_values=MISSING_TOKENS,
+                engine="pyarrow",
+            )
+        except Exception:
+            df = None
+
+    if df is None:
+        try:
+            df = pd.read_csv(
+                io.BytesIO(raw_bytes),
+                sep=delimiter,
+                encoding=encoding,
+                dtype=str,
+                keep_default_na=False,
+                na_values=MISSING_TOKENS,
+            )
+        except (pd.errors.EmptyDataError, pd.errors.ParserError, UnicodeDecodeError, ValueError) as exc:
+            raise IngestError(f"Failed to parse delimited file: {exc}") from exc
 
     if df.columns.empty:
         raise IngestError("Uploaded file contains no columns.")
@@ -770,7 +841,11 @@ def _ingest_delimited_bytes(
     warnings_list = _collect_header_rename_warnings(raw_headers, actual_headers)
 
     df, columns_meta, column_types, numeric_columns, schema_warnings, applied_overrides = (
-        infer_dataframe_schema(df, type_overrides=type_overrides)
+        infer_dataframe_schema(
+            df,
+            type_overrides=type_overrides,
+            _missing_tokens_applied=True,
+        )
     )
     warnings_list.extend(schema_warnings)
 

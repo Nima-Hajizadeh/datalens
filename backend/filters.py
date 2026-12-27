@@ -364,6 +364,9 @@ def _evaluate_group(
     return combined
 
 
+_NUMERIC_SEARCH_CHARS: frozenset[str] = frozenset("0123456789.+-einf")
+
+
 def _evaluate_search(
     df: pd.DataFrame,
     column_types: Mapping[str, ColumnType],
@@ -376,23 +379,44 @@ def _evaluate_search(
     if n_rows == 0:
         return combined
 
-    target_cols = (
+    raw_target_cols = (
         list(dict.fromkeys(search_columns))
         if search_columns is not None
         else [col for col in df.columns if col in column_types]
     )
-
-    for col in target_cols:
+    for col in raw_target_cols:
         if col not in df.columns:
             raise FilterError(f"Unknown search column: {col!r}.")
 
+    # A non-null IEEE-754 float or int64 formatted as string can only contain characters in
+    # "0123456789.+-einf" (case-insensitive). Skip numeric stringification when mathematically impossible.
+    can_match_numeric = set(query.lower()).issubset(_NUMERIC_SEARCH_CHARS)
+
+    # Scan fast string/categorical columns first so already-matched rows short-circuit numeric scans.
+    str_cols: list[str] = []
+    other_cols: list[str] = []
+    for col in raw_target_cols:
+        if column_types.get(col) != "numeric" and isinstance(df[col].dtype, pd.StringDtype):
+            str_cols.append(col)
+        else:
+            other_cols.append(col)
+
+    for col in (*str_cols, *other_cols):
         series = df[col]
+        col_type = column_types.get(col)
+        if (
+            not can_match_numeric
+            and col_type == "numeric"
+            and pd.api.types.is_numeric_dtype(series.dtype)
+            and not pd.api.types.is_bool_dtype(series.dtype)
+        ):
+            continue
+
         notna = series.notna().to_numpy(dtype=bool)
         candidate_mask = (~combined) & notna
         if not candidate_mask.any():
             continue
 
-        col_type = column_types.get(col)
         if col_type != "numeric" and isinstance(series.dtype, pd.StringDtype):
             matched = series.str.contains(
                 query, case=False, regex=False, na=False
@@ -464,7 +488,7 @@ def apply_filter_state(
     elif search_mask is not None:
         result = df.loc[search_mask]
     else:
-        result = df.copy()
+        result = df.copy(deep=False)
 
     if filter_state.sort:
         result = result.sort_values(

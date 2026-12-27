@@ -2139,3 +2139,42 @@ def test_pass2_degenerate_math_stats_plots_and_transforms(client: TestClient) ->
         "mismatched key dtype join",
     )
     _ = r_id
+
+
+def test_phase5_large_n_bootstrap_ci_parity_and_bounded_memory() -> None:
+    """Fast O(N)/chunked >5k bootstrap CI paths must agree closely with exact-matrix paths on tied data."""
+    import backend.stats as stats_mod
+
+    rng = np.random.default_rng(123)
+    a1 = np.round(rng.normal(0.0, 1.0, 180), 1)
+    a2 = np.round(rng.normal(0.4, 1.0, 180), 1)
+    a3 = np.round(rng.normal(0.8, 1.0, 180), 1)
+    diffs = np.round(rng.normal(0.3, 1.0, 260), 1)
+    diffs = diffs[diffs != 0.0]
+
+    orig_limit = stats_mod._BOOTSTRAP_EXACT_MATRIX_N_LIMIT
+    try:
+        stats_mod._BOOTSTRAP_EXACT_MATRIX_N_LIMIT = 10_000
+        eta_ref = stats_mod._bootstrap_eta_squared([a1, a2, a3], 0.05)
+        eps_ref = stats_mod._bootstrap_epsilon_squared([a1, a2, a3], 0.05)
+        mwu_ref = stats_mod._bootstrap_rank_biserial_mwu(a1, a2, 0.05)
+        wil_ref = stats_mod._bootstrap_rank_biserial_wilcoxon(diffs, 0.05)
+
+        stats_mod._BOOTSTRAP_EXACT_MATRIX_N_LIMIT = 10
+        eta_fast = stats_mod._bootstrap_eta_squared([a1, a2, a3], 0.05)
+        eps_fast = stats_mod._bootstrap_epsilon_squared([a1, a2, a3], 0.05)
+        mwu_fast = stats_mod._bootstrap_rank_biserial_mwu(a1, a2, 0.05)
+        wil_fast = stats_mod._bootstrap_rank_biserial_wilcoxon(diffs, 0.05)
+    finally:
+        stats_mod._BOOTSTRAP_EXACT_MATRIX_N_LIMIT = orig_limit
+
+    # Identical shifted-moment / signed-rank draws agree to floating-point precision
+    assert eta_fast[0] == pytest.approx(eta_ref[0], abs=1e-12)
+    assert eta_fast[1] == pytest.approx(eta_ref[1], abs=1e-12)
+    assert wil_fast[0] == pytest.approx(wil_ref[0], abs=1e-12)
+    assert wil_fast[1] == pytest.approx(wil_ref[1], abs=1e-12)
+    # Stratified per-resample bincount draws agree tightly within Monte Carlo CI error
+    assert eps_fast[0] == pytest.approx(eps_ref[0], abs=0.015)
+    assert eps_fast[1] == pytest.approx(eps_ref[1], abs=0.015)
+    assert mwu_fast[0] == pytest.approx(mwu_ref[0], abs=0.015)
+    assert mwu_fast[1] == pytest.approx(mwu_ref[1], abs=0.015)

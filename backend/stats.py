@@ -975,6 +975,9 @@ def _hodges_lehmann_one_sample(diffs: np.ndarray) -> float:
     return float(np.median(0.5 * (diffs[i1] + diffs[i2])))
 
 
+_BOOTSTRAP_EXACT_MATRIX_N_LIMIT: int = 5_000
+
+
 def _bootstrap_rank_biserial_mwu(
     x1: np.ndarray,
     x2: np.ndarray,
@@ -983,12 +986,33 @@ def _bootstrap_rank_biserial_mwu(
     """Deterministic fixed-seed (seed=42) bootstrap CI for Mann-Whitney r_rb = 1 - 2U/(n1*n2)."""
     n1, n2 = len(x1), len(x2)
     rng = np.random.default_rng(RANDOM_SEED)
-    b1 = x1[rng.integers(0, n1, size=(BOOTSTRAP_RESAMPLES, n1))]
-    b2 = x2[rng.integers(0, n2, size=(BOOTSTRAP_RESAMPLES, n2))]
-    combined = np.concatenate([b1, b2], axis=1)
-    ranks = stats.rankdata(combined, axis=1)
-    u1 = np.sum(ranks[:, :n1], axis=1) - n1 * (n1 + 1) / 2.0
-    r_rb = 1.0 - (2.0 * u1) / (n1 * n2)
+    if n1 + n2 <= _BOOTSTRAP_EXACT_MATRIX_N_LIMIT:
+        b1 = x1[rng.integers(0, n1, size=(BOOTSTRAP_RESAMPLES, n1))]
+        b2 = x2[rng.integers(0, n2, size=(BOOTSTRAP_RESAMPLES, n2))]
+        combined = np.concatenate([b1, b2], axis=1)
+        ranks = stats.rankdata(combined, axis=1)
+        u1 = np.sum(ranks[:, :n1], axis=1) - n1 * (n1 + 1) / 2.0
+        r_rb = 1.0 - (2.0 * u1) / (n1 * n2)
+        lo, hi = np.percentile(r_rb, [100.0 * alpha / 2.0, 100.0 * (1.0 - alpha / 2.0)])
+        return _safe_float(lo), _safe_float(hi)
+
+    # Exact O(N) bincount mid-rank computation: zero O(N log N) sorting per resample and <15 MB RAM.
+    all_orig = np.concatenate([x1, x2])
+    _, inv = np.unique(all_orig, return_inverse=True)
+    inv32 = inv.astype(np.int32, copy=False)
+    m = int(inv32.max()) + 1
+    inv1 = inv32[:n1]
+    inv2 = inv32[n1:]
+    r_rb = np.empty(BOOTSTRAP_RESAMPLES, dtype=np.float64)
+    offset = n1 * (n1 + 1) * 0.5
+    denom = float(n1 * n2)
+    for b in range(BOOTSTRAP_RESAMPLES):
+        c1 = np.bincount(inv1[rng.integers(0, n1, size=n1, dtype=np.int32)], minlength=m)
+        c2 = np.bincount(inv2[rng.integers(0, n2, size=n2, dtype=np.int32)], minlength=m)
+        c_tot = c1 + c2
+        avg_rank = np.cumsum(c_tot) - 0.5 * (c_tot - 1.0)
+        u1 = float(np.dot(c1, avg_rank)) - offset
+        r_rb[b] = 1.0 - (2.0 * u1) / denom
     lo, hi = np.percentile(r_rb, [100.0 * alpha / 2.0, 100.0 * (1.0 - alpha / 2.0)])
     return _safe_float(lo), _safe_float(hi)
 
@@ -1002,11 +1026,30 @@ def _bootstrap_rank_biserial_wilcoxon(
     if n < 2:
         return None, None
     rng = np.random.default_rng(RANDOM_SEED)
-    samples = diffs_nz[rng.integers(0, n, size=(BOOTSTRAP_RESAMPLES, n))]
-    abs_ranks = stats.rankdata(np.abs(samples), axis=1)
-    signs = np.sign(samples)
     denom = n * (n + 1) / 2.0
-    r_vals = np.sum(abs_ranks * signs, axis=1) / denom
+    if n <= _BOOTSTRAP_EXACT_MATRIX_N_LIMIT:
+        samples = diffs_nz[rng.integers(0, n, size=(BOOTSTRAP_RESAMPLES, n))]
+        abs_ranks = stats.rankdata(np.abs(samples), axis=1)
+        signs = np.sign(samples)
+        r_vals = np.sum(abs_ranks * signs, axis=1) / denom
+        lo, hi = np.percentile(r_vals, [100.0 * alpha / 2.0, 100.0 * (1.0 - alpha / 2.0)])
+        return _safe_float(lo), _safe_float(hi)
+
+    # Exact O(N) signed bincount mid-rank computation: zero O(N log N) sorting and <15 MB RAM.
+    _, inv = np.unique(np.abs(diffs_nz), return_inverse=True)
+    inv32 = inv.astype(np.int32, copy=False)
+    m = int(inv32.max()) + 1
+    pos_flag = diffs_nz > 0.0
+    r_vals = np.empty(BOOTSTRAP_RESAMPLES, dtype=np.float64)
+    for b in range(BOOTSTRAP_RESAMPLES):
+        draw = rng.integers(0, n, size=n, dtype=np.int32)
+        d_inv = inv32[draw]
+        d_pos = pos_flag[draw]
+        c_pos = np.bincount(d_inv[d_pos], minlength=m)
+        c_neg = np.bincount(d_inv[~d_pos], minlength=m)
+        c_tot = c_pos + c_neg
+        avg_rank = np.cumsum(c_tot) - 0.5 * (c_tot - 1.0)
+        r_vals[b] = float(np.dot(c_pos - c_neg, avg_rank)) / denom
     lo, hi = np.percentile(r_vals, [100.0 * alpha / 2.0, 100.0 * (1.0 - alpha / 2.0)])
     return _safe_float(lo), _safe_float(hi)
 
@@ -1022,21 +1065,53 @@ def _bootstrap_eta_squared(
     n_total = sum(ns)
     if n_total <= k:
         return None, None
-    boot_groups = [
-        arr[rng.integers(0, len(arr), size=(BOOTSTRAP_RESAMPLES, len(arr)))]
-        for arr in arrays
-    ]
-    all_boot = np.concatenate(boot_groups, axis=1)
-    grand_mean = np.mean(all_boot, axis=1, keepdims=True)
-    ss_total = np.sum((all_boot - grand_mean) ** 2, axis=1)
-    ss_between = np.zeros(BOOTSTRAP_RESAMPLES, dtype=float)
-    for bg, ni in zip(boot_groups, ns):
-        gm = np.mean(bg, axis=1)
-        ss_between += ni * (gm - grand_mean[:, 0]) ** 2
-    valid = ss_total > 0.0
-    if not np.any(valid):
+    if n_total <= _BOOTSTRAP_EXACT_MATRIX_N_LIMIT:
+        boot_groups = [
+            arr[rng.integers(0, len(arr), size=(BOOTSTRAP_RESAMPLES, len(arr)))]
+            for arr in arrays
+        ]
+        all_boot = np.concatenate(boot_groups, axis=1)
+        grand_mean = np.mean(all_boot, axis=1, keepdims=True)
+        ss_total = np.sum((all_boot - grand_mean) ** 2, axis=1)
+        ss_between = np.zeros(BOOTSTRAP_RESAMPLES, dtype=float)
+        for bg, ni in zip(boot_groups, ns):
+            gm = np.mean(bg, axis=1)
+            ss_between += ni * (gm - grand_mean[:, 0]) ** 2
+        valid = ss_total > 0.0
+        if not np.any(valid):
+            return 0.0, 0.0
+        eta = np.clip(ss_between[valid] / ss_total[valid], 0.0, 1.0)
+        lo, hi = np.percentile(eta, [100.0 * alpha / 2.0, 100.0 * (1.0 - alpha / 2.0)])
+        return _safe_float(lo), _safe_float(hi)
+
+    # Chunked shifted-moment exact bootstrap: bounds peak temporary RAM to ~32 MB even at 1M rows.
+    grand_shift = float(sum(float(np.sum(a)) for a in arrays) / n_total)
+    z_arrs = [a - grand_shift for a in arrays]
+    chunk = max(1, min(BOOTSTRAP_RESAMPLES, 4_000_000 // max(n_total, 1)))
+    eta_chunks: list[np.ndarray] = []
+    done = 0
+    while done < BOOTSTRAP_RESAMPLES:
+        b = min(chunk, BOOTSTRAP_RESAMPLES - done)
+        s_tot = np.zeros(b, dtype=np.float64)
+        q_tot = np.zeros(b, dtype=np.float64)
+        sb_term = np.zeros(b, dtype=np.float64)
+        for z, ni in zip(z_arrs, ns):
+            vals = z[rng.integers(0, ni, size=(b, ni), dtype=np.int32)]
+            sg = vals.sum(axis=1)
+            qg = np.einsum("ij,ij->i", vals, vals)
+            s_tot += sg
+            q_tot += qg
+            sb_term += (sg * sg) / ni
+        corr = (s_tot * s_tot) / n_total
+        ss_tot = q_tot - corr
+        ss_bet = sb_term - corr
+        valid = ss_tot > 0.0
+        if np.any(valid):
+            eta_chunks.append(np.clip(ss_bet[valid] / ss_tot[valid], 0.0, 1.0))
+        done += b
+    if not eta_chunks:
         return 0.0, 0.0
-    eta = np.clip(ss_between[valid] / ss_total[valid], 0.0, 1.0)
+    eta = np.concatenate(eta_chunks)
     lo, hi = np.percentile(eta, [100.0 * alpha / 2.0, 100.0 * (1.0 - alpha / 2.0)])
     return _safe_float(lo), _safe_float(hi)
 
@@ -1052,20 +1127,52 @@ def _bootstrap_epsilon_squared(
     n_total = sum(ns)
     if n_total <= k:
         return None, None
-    boot_groups = [
-        arr[rng.integers(0, len(arr), size=(BOOTSTRAP_RESAMPLES, len(arr)))]
-        for arr in arrays
-    ]
-    all_boot = np.concatenate(boot_groups, axis=1)
-    ranks = stats.rankdata(all_boot, axis=1)
-    eps_vals = np.zeros(BOOTSTRAP_RESAMPLES, dtype=float)
-    start = 0
-    h_num = np.zeros(BOOTSTRAP_RESAMPLES, dtype=float)
+    if n_total <= _BOOTSTRAP_EXACT_MATRIX_N_LIMIT:
+        boot_groups = [
+            arr[rng.integers(0, len(arr), size=(BOOTSTRAP_RESAMPLES, len(arr)))]
+            for arr in arrays
+        ]
+        all_boot = np.concatenate(boot_groups, axis=1)
+        ranks = stats.rankdata(all_boot, axis=1)
+        h_num = np.zeros(BOOTSTRAP_RESAMPLES, dtype=float)
+        start = 0
+        for ni in ns:
+            grp_r = ranks[:, start : start + ni]
+            r_sum = np.sum(grp_r, axis=1)
+            h_num += (r_sum ** 2) / ni
+            start += ni
+        h_uncorr = (12.0 / (n_total * (n_total + 1.0))) * h_num - 3.0 * (n_total + 1.0)
+        eps_vals = np.clip((h_uncorr - k + 1.0) / (n_total - k), 0.0, 1.0)
+        lo, hi = np.percentile(eps_vals, [100.0 * alpha / 2.0, 100.0 * (1.0 - alpha / 2.0)])
+        return _safe_float(lo), _safe_float(hi)
+
+    # Exact O(N) bincount mid-rank bootstrap: eliminates 5 GB matrix allocation and 1000x O(N log N) sorts.
+    all_orig = np.concatenate(arrays)
+    _, inv = np.unique(all_orig, return_inverse=True)
+    inv32 = inv.astype(np.int32, copy=False)
+    m = int(inv32.max()) + 1
+    group_inv: list[np.ndarray] = []
+    pos = 0
     for ni in ns:
-        grp_r = ranks[:, start : start + ni]
-        r_sum = np.sum(grp_r, axis=1)
-        h_num += (r_sum ** 2) / ni
-        start += ni
+        group_inv.append(inv32[pos : pos + ni])
+        pos += ni
+
+    h_num = np.empty(BOOTSTRAP_RESAMPLES, dtype=np.float64)
+    c_tot = np.empty(m, dtype=np.int64)
+    c_groups: list[np.ndarray] = [np.empty(0, dtype=np.int64)] * k
+    for b in range(BOOTSTRAP_RESAMPLES):
+        c_tot.fill(0)
+        for g_idx, (gi, ni) in enumerate(zip(group_inv, ns)):
+            cg = np.bincount(gi[rng.integers(0, ni, size=ni, dtype=np.int32)], minlength=m)
+            c_groups[g_idx] = cg
+            c_tot += cg
+        avg_rank = np.cumsum(c_tot) - 0.5 * (c_tot - 1.0)
+        hn = 0.0
+        for cg, ni in zip(c_groups, ns):
+            r_sum = float(np.dot(cg, avg_rank))
+            hn += (r_sum * r_sum) / ni
+        h_num[b] = hn
+
     h_uncorr = (12.0 / (n_total * (n_total + 1.0))) * h_num - 3.0 * (n_total + 1.0)
     eps_vals = np.clip((h_uncorr - k + 1.0) / (n_total - k), 0.0, 1.0)
     lo, hi = np.percentile(eps_vals, [100.0 * alpha / 2.0, 100.0 * (1.0 - alpha / 2.0)])

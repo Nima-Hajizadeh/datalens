@@ -63,47 +63,49 @@ _MONTH_TO_INT: dict[str, int] = {
     "dec": 12,
 }
 
-# Non-capturing regex patterns (safe for both Python re and Pandas str.contains
-# without triggering UserWarning about match groups).
+# Non-capturing ASCII-class regex patterns (safe for both Python re and PyArrow C++ RE2
+# via Pandas str.contains without falling back to Python per-element loops).
+_WS = r"[ \t\r\n\f\v]"
 _MONTH_ABBR = r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)"
 _DAY_NUM = r"(?:0?[1-9]|[12][0-9]|3[01])"
 _MONTH_NUM = r"(?:0?[1-9]|1[0-2])"
-_YEAR_2_OR_4 = r"(?:(?:19|20)\d{2}|\d{2})"
-_YEAR_4 = r"(?:19|20)\d{2}"
+_YEAR_2_OR_4 = r"(?:(?:19|20)[0-9]{2}|[0-9]{2})"
+_YEAR_4 = r"(?:19|20)[0-9]{2}"
 
 _SHORT_DATE_BODY = (
     rf"(?:{_DAY_NUM}-{_MONTH_ABBR}(?:-{_YEAR_2_OR_4})?"
     rf"|{_MONTH_ABBR}-{_DAY_NUM}(?:-{_YEAR_2_OR_4})?)"
 )
 _FULL_DATE_BODY = (
-    rf"(?:{_YEAR_4}[-/]{_MONTH_NUM}[-/]{_DAY_NUM}(?:\s+00:00:00)?"
+    rf"(?:{_YEAR_4}[-/]{_MONTH_NUM}[-/]{_DAY_NUM}(?:{_WS}+00:00:00)?"
     rf"|(?:{_MONTH_NUM}/{_DAY_NUM}|{_DAY_NUM}/{_MONTH_NUM})/{_YEAR_2_OR_4})"
 )
 
-_SHORT_DATE_GENE_PATTERN: str = rf"^\s*{_SHORT_DATE_BODY}\s*$"
-_FULL_DATE_GENE_PATTERN: str = rf"^\s*{_FULL_DATE_BODY}\s*$"
-_ALL_DATE_GENE_PATTERN: str = rf"^\s*(?:{_SHORT_DATE_BODY}|{_FULL_DATE_BODY})\s*$"
+_SHORT_DATE_GENE_PATTERN: str = rf"^{_WS}*{_SHORT_DATE_BODY}{_WS}*$"
+_FULL_DATE_GENE_PATTERN: str = rf"^{_WS}*{_FULL_DATE_BODY}{_WS}*$"
+_ALL_DATE_GENE_PATTERN: str = rf"^{_WS}*(?:{_SHORT_DATE_BODY}|{_FULL_DATE_BODY}){_WS}*$"
 
 # 5-digit Excel serial dates in [30000, 55000] (approx. 1982-02-18 to 2050-08-03),
 # allowing optional trailing ".0" from float-exported CSV cells.
-_EXCEL_SERIAL_DATE_PATTERN: str = r"^\s*(?:3\d{4}|4\d{4}|5[0-4]\d{3}|55000)(?:\.0+)?\s*$"
+_EXCEL_SERIAL_DATE_PATTERN: str = rf"^{_WS}*(?:3[0-9]{{4}}|4[0-9]{{4}}|5[0-4][0-9]{{3}}|55000)(?:\.0+)?{_WS}*$"
 
 # RIKEN / accession scientific-notation floats (e.g. 2310009E13 -> 2.31E+13).
-_RIKEN_SCI_FLOAT_PATTERN: str = r"^\s*\d+(?:\.\d+)?[eE]\+\d+\s*$"
+_RIKEN_SCI_FLOAT_PATTERN: str = rf"^{_WS}*[0-9]+(?:\.[0-9]+)?[eE]\+[0-9]+{_WS}*$"
 
 # Exact 30 legacy date-prone HGNC symbols (case-insensitive).
 _LEGACY_HGNC_PATTERN: str = (
-    r"^\s*(?:SEPT(?:[1-9]|1[0-5])|MARCH(?:[1-9]|1[01])|MARC[12]|DEC1|OCT4)\s*$"
+    rf"^{_WS}*(?:SEPT(?:[1-9]|1[0-5])|MARCH(?:[1-9]|1[01])|MARC[12]|DEC1|OCT4){_WS}*$"
 )
 
 # Combined single-pass prefilter matching any candidate of the 4 Gene Guard categories.
 _ANY_GENE_GUARD_PATTERN: str = (
-    rf"^\s*(?:{_SHORT_DATE_BODY}"
+    rf"^{_WS}*(?:{_SHORT_DATE_BODY}"
     rf"|{_FULL_DATE_BODY}"
-    rf"|(?:3\d{{4}}|4\d{{4}}|5[0-4]\d{{3}}|55000)(?:\.0+)?"
-    rf"|\d+(?:\.\d+)?[eE]\+\d+"
-    rf"|SEPT(?:[1-9]|1[0-5])|MARCH(?:[1-9]|1[01])|MARC[12]|DEC1|OCT4)\s*$"
+    rf"|(?:3[0-9]{{4}}|4[0-9]{{4}}|5[0-4][0-9]{{3}}|55000)(?:\.0+)?"
+    rf"|[0-9]+(?:\.[0-9]+)?[eE]\+[0-9]+"
+    rf"|SEPT(?:[1-9]|1[0-5])|MARCH(?:[1-9]|1[01])|MARC[12]|DEC1|OCT4){_WS}*$"
 )
+_PURE_NUM_PATTERN: str = rf"^{_WS}*[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+){_WS}*$"
 
 _SHORT_DATE_GENE_RE = re.compile(_SHORT_DATE_GENE_PATTERN, re.IGNORECASE)
 _FULL_DATE_GENE_RE = re.compile(_FULL_DATE_GENE_PATTERN, re.IGNORECASE)
@@ -560,10 +562,10 @@ def _scan_column_gene_guard(
     unique_idx = pd.Series(vc.index, dtype="string")
     counts_arr = vc.to_numpy(dtype=np.int64, copy=False)
 
-    # Single-pass vectorized prefilter across unique values; skips 99%+ of clean
-    # high-cardinality columns without running secondary heuristics.
+    # Single-pass C++ RE2 vectorized prefilter across unique values; skips 99%+ of clean
+    # high-cardinality columns without falling back to Python regex loops.
     candidate_mask = unique_idx.str.contains(
-        _ANY_GENE_GUARD_RE, regex=True, na=False
+        _ANY_GENE_GUARD_PATTERN, case=False, regex=True, na=False
     ).to_numpy(dtype=np.bool_)
 
     if not bool(candidate_mask.any()):
@@ -575,19 +577,19 @@ def _scan_column_gene_guard(
     cand_counts = counts_arr[cand_pos]
 
     short_date_sub = cand_series.str.contains(
-        _SHORT_DATE_GENE_RE, regex=True, na=False
+        _SHORT_DATE_GENE_PATTERN, case=False, regex=True, na=False
     ).to_numpy(dtype=np.bool_)
     full_date_sub = cand_series.str.contains(
-        _FULL_DATE_GENE_RE, regex=True, na=False
+        _FULL_DATE_GENE_PATTERN, case=False, regex=True, na=False
     ).to_numpy(dtype=np.bool_)
     serial_sub = cand_series.str.contains(
-        _EXCEL_SERIAL_DATE_RE, regex=True, na=False
+        _EXCEL_SERIAL_DATE_PATTERN, case=True, regex=True, na=False
     ).to_numpy(dtype=np.bool_)
     riken_sub = cand_series.str.contains(
-        _RIKEN_SCI_FLOAT_RE, regex=True, na=False
+        _RIKEN_SCI_FLOAT_PATTERN, case=True, regex=True, na=False
     ).to_numpy(dtype=np.bool_)
     legacy_sub = cand_series.str.contains(
-        _LEGACY_HGNC_RE, regex=True, na=False
+        _LEGACY_HGNC_PATTERN, case=False, regex=True, na=False
     ).to_numpy(dtype=np.bool_)
 
     is_gene_named = bool(_GENE_COL_NAME_RE.search(col))
@@ -623,7 +625,7 @@ def _scan_column_gene_guard(
             & (~full_riken_mask)
         )
         pure_num_mask = unique_idx.str.contains(
-            _PURE_NUM_RE, regex=True, na=False
+            _PURE_NUM_PATTERN, case=True, regex=True, na=False
         ).to_numpy(dtype=np.bool_)
 
         gene_token_rows = int(counts_arr[gene_token_mask].sum())
