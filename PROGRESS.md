@@ -139,3 +139,14 @@ All timings are live `uvicorn backend.main:app --host 127.0.0.1` HTTP wall-clock
   - Phase 4B (`31a3888`): 7 UI/WCAG bugs caught & fixed, 25/25 Playwright E2E green (0 console/page errors, 0 external requests), 0 WCAG 2.2 AA contrast/target/overflow failures across Dark & Light themes at `1024×768` & `1440×900`.
   - Docs & Screenshots (`f96d78f`): Updated `BUGS.md` (18 bugs), `BACKLOG.md` (42/42 Done), `FEATURES.md` (45/45 Verified on v2), `README.md`, and refreshed `screenshots/v2/` images.
 - **Phase 5 (Profile First & Optimize Measured Bottlenecks)**: `cProfile`-guided backend optimizations (`3d9e761`) + final DoD full-suite verification (`419 / 419` passing, `92%` backend coverage, 0 static audit findings).
+
+---
+
+## GitHub Pages & Dual-Runtime Maintenance Policy
+
+- **Push after every commit**: Push every commit to `origin main` on the public GitHub repository (`https://github.com/Nima-Hajizadeh/datalens`) so the repo and GitHub Pages deployment stay in sync.
+- **Keep both versions working**:
+  1. **Local FastAPI version** (`backend/main.py` + `frontend/mode.js` set to `"server"`, launched with `.venv/bin/python -m backend.main` on `127.0.0.1:8000`).
+  2. **Browser / GitHub Pages version** (`backend/browser_api.py` running the exact same `backend/*.py` modules via **Pyodide 314.0.8** inside an ES-module Web Worker, built by `scripts/build_pages.py` with all wheels bundled locally — zero runtime CDN requests; uploaded files never leave the browser).
+- **Pages Deployment**: Deployed from the `gh-pages` branch (`/` root) built with `scripts/build_pages.py`. The ready-to-use GitHub Actions workflow template lives at `scripts/pages.workflow.yml` (move to `.github/workflows/pages.yml` after granting the `workflow` OAuth scope via `gh auth refresh -h github.com -s workflow` if automated deploys on push are desired).
+- **Performance targets scope**: Apply the Phase 5 performance targets (`200k query < 500 ms`, `1M query < 2 s`, `1M upload < 30 s`, `200k plot < 2 s`) to the **local FastAPI version only**; the browser Pyodide version operates inside a single-threaded 32-bit WebAssembly sandbox with a `100 MB` upload cap (`BROWSER_MAX_FILE_SIZE_BYTES`).

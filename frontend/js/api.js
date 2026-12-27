@@ -12,6 +12,11 @@ import {
   showToast,
 } from "./dom.js";
 import { emit } from "./state.js";
+import {
+  formDataToWorkerPayload,
+  isBrowserMode,
+  workerRequest,
+} from "./pyodide_client.js";
 
 export const PROGRESS_DELAY_MS = 400;
 
@@ -264,6 +269,10 @@ export async function extractErrorDetail(response) {
 export function normalizeErrorMessage(status, rawDetail) {
   const detail = String(rawDetail || "").trim();
   if (status === 0) {
+    if (isBrowserMode()) {
+      const base = detail || "Could not run the in-browser Python engine.";
+      return `${base} Reload the page to restart the Pyodide runtime and try again.`;
+    }
     const base = detail || "Could not reach the local DataLens server.";
     return `${base} Check that the local server is still running and try again.`;
   }
@@ -319,7 +328,16 @@ export async function fetchJson(url, options = {}, family = null, meta = {}) {
   try {
     let response;
     try {
-      response = await fetch(url, fetchOptions);
+      if (isBrowserMode()) {
+        response = await workerRequest({
+          method: fetchOptions.method || "GET",
+          path: url,
+          bodyText: typeof fetchOptions.body === "string" ? fetchOptions.body : null,
+          signal: fetchOptions.signal || null,
+        });
+      } else {
+        response = await fetch(url, fetchOptions);
+      }
     } catch (err) {
       if (err && err.name === "AbortError") {
         return { aborted: true, data: null };
@@ -400,7 +418,16 @@ export async function fetchBlob(url, options = {}, family = "export", meta = {})
   try {
     let response;
     try {
-      response = await fetch(url, fetchOptions);
+      if (isBrowserMode()) {
+        response = await workerRequest({
+          method: fetchOptions.method || "GET",
+          path: url,
+          bodyText: typeof fetchOptions.body === "string" ? fetchOptions.body : null,
+          signal: fetchOptions.signal || null,
+        });
+      } else {
+        response = await fetch(url, fetchOptions);
+      }
     } catch (err) {
       if (err && err.name === "AbortError") {
         return { aborted: true, blob: null, headers: null, filename: null };
@@ -459,6 +486,75 @@ export function uploadWithProgress(url, formData, onProgress = null, family = "u
     immediate: true,
     initialPct: 0,
   });
+
+  if (isBrowserMode()) {
+    const controller = new AbortController();
+    controllers[family] = controller;
+    return (async () => {
+      try {
+        const { fileBytes, formFields } = await formDataToWorkerPayload(
+          formData,
+          (info) => {
+            if (seq === reqSeq[family]) {
+              const label =
+                info.pct >= 100
+                  ? "Parsing dataset in browser Python..."
+                  : `Reading file... ${Math.round(info.pct)}%`;
+              progress.setPercent(info.pct, label);
+              if (typeof onProgress === "function") {
+                onProgress(info);
+              }
+            }
+          }
+        );
+        if (controller.signal.aborted || seq !== reqSeq[family]) {
+          return { aborted: true, data: null };
+        }
+        progress.setPercent(null, "Parsing dataset in browser Python...");
+        const response = await workerRequest({
+          method: "POST",
+          path: url,
+          fileBytes,
+          formFields,
+          signal: controller.signal,
+        });
+        if (seq !== reqSeq[family]) {
+          return { aborted: true, data: null };
+        }
+        if (!response.ok) {
+          const rawDetail = await extractErrorDetail(response);
+          if (response.status === 404) {
+            showSessionExpiredError(rawDetail);
+            throw new ApiError(404, rawDetail, true);
+          }
+          throw new ApiError(
+            response.status,
+            normalizeErrorMessage(response.status, rawDetail),
+            false
+          );
+        }
+        const parsed = await response.json();
+        return { aborted: false, data: parsed };
+      } catch (err) {
+        if (err && err.name === "AbortError") {
+          return { aborted: true, data: null };
+        }
+        if (err instanceof ApiError) {
+          throw err;
+        }
+        throw new ApiError(
+          0,
+          normalizeErrorMessage(0, err && err.message ? err.message : "Upload failed."),
+          false
+        );
+      } finally {
+        if (controllers[family] === controller) {
+          controllers[family] = null;
+        }
+        progress.done();
+      }
+    })();
+  }
 
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();

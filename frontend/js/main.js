@@ -10,7 +10,9 @@ import {
   abortRequest,
   fetchJson,
   initProgressControls,
+  startProgressOp,
 } from "./api.js";
+import { isBrowserMode, onPyodideStatus, warmupPyodide } from "./pyodide_client.js";
 import {
   initCharts,
   onLayoutResized,
@@ -341,6 +343,33 @@ function bootstrap() {
   renderTransformPanel();
   renderStepHistory();
   switchTab("table");
+
+  if (isBrowserMode()) {
+    const emptySub = document.querySelector(".empty-subtitle");
+    if (emptySub) {
+      emptySub.textContent =
+        "Runs 100% in your browser via Pyodide WebAssembly. Uploaded files (up to 100 MB) never leave your device.";
+    }
+    const runtimeProgress = startProgressOp("pyodide", "Loading Python runtime (first visit only)...", {
+      immediate: true,
+      initialPct: 5,
+    });
+    const unsub = onPyodideStatus(({ message, pct, ready }) => {
+      if (ready) {
+        runtimeProgress.done();
+        unsub();
+      } else {
+        runtimeProgress.setPercent(typeof pct === "number" ? pct : null, message);
+      }
+    });
+    warmupPyodide().catch((err) => {
+      runtimeProgress.done();
+      unsub();
+      showError(
+        `Failed to start the in-browser Python engine (${err && err.message ? err.message : err}). Reload the page to try again.`
+      );
+    });
+  }
 }
 
 if (document.readyState === "loading") {
