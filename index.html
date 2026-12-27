@@ -1,0 +1,859 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>DataLens — Local Scientific Tabular Studio</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none'%3E%3Crect x='2.5' y='2.5' width='19' height='19' rx='4.5' fill='%230D0D0F' stroke='%233B82F6' stroke-width='1.8'/%3E%3Ccircle cx='11' cy='11' r='4.2' stroke='%23F4F4F5' stroke-width='1.7'/%3E%3Cline x1='14.2' y1='14.2' x2='18.2' y2='18.2' stroke='%233B82F6' stroke-width='2' stroke-linecap='round'/%3E%3Ccircle cx='11' cy='11' r='1.3' fill='%233B82F6'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <div id="app-shell" class="app-shell">
+    <!-- Top Bar -->
+    <header class="topbar" role="banner">
+      <div class="topbar-left">
+        <button
+          type="button"
+          id="btn-toggle-sidebar"
+          class="icon-btn"
+          aria-expanded="true"
+          aria-controls="sidebar"
+          aria-label="Toggle sidebar"
+          title="Toggle sidebar"
+        >
+          <svg width="18" height="18" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <rect x="2.5" y="3.5" width="15" height="13" rx="2" stroke="currentColor" stroke-width="1.5"/>
+            <line x1="7.5" y1="3.5" x2="7.5" y2="16.5" stroke="currentColor" stroke-width="1.5"/>
+          </svg>
+        </button>
+
+        <div class="brand">
+          <svg class="brand-logo" width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <rect x="2.5" y="2.5" width="19" height="19" rx="4.5" stroke="#3B82F6" stroke-width="1.8"/>
+            <circle cx="11" cy="11" r="4.2" stroke="currentColor" stroke-width="1.7"/>
+            <line x1="14.2" y1="14.2" x2="18.2" y2="18.2" stroke="#3B82F6" stroke-width="2" stroke-linecap="round"/>
+            <circle cx="11" cy="11" r="1.3" fill="#3B82F6"/>
+          </svg>
+          <span class="brand-title">DataLens</span>
+        </div>
+
+        <div class="topbar-divider" aria-hidden="true"></div>
+
+        <div class="upload-group">
+          <button type="button" id="btn-upload" class="btn btn-primary btn-sm">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M8 10.5V2.5M8 2.5L4.75 5.75M8 2.5L11.25 5.75" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+              <path d="M2.5 11.5V12.5C2.5 13.0523 2.94772 13.5 3.5 13.5H12.5C13.0523 13.5 13.5 13.0523 13.5 12.5V11.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+            </svg>
+            <span>Upload</span>
+          </button>
+          <input
+            type="file"
+            id="file-input"
+            accept=".csv,.tsv,.txt,.xlsx,.parquet,.pq,.json,.jsonl,.ndjson,.gz"
+            hidden
+          >
+
+          <button
+            type="button"
+            id="btn-import-preview"
+            class="btn btn-secondary btn-sm topbar-compact-hide"
+            title="Preview sheet, delimiter, and column types before importing"
+          >Preview</button>
+
+          <button
+            type="button"
+            id="btn-load-sample"
+            class="btn btn-ghost btn-sm topbar-compact-hide"
+            title="Load built-in bioinformatics sample dataset"
+          >Sample</button>
+
+          <label class="delimiter-wrap" for="delimiter-select" title="File delimiter (changing re-parses the current delimited file)">
+            <span class="sr-only">Delimiter</span>
+            <select id="delimiter-select" class="select-control select-sm" aria-label="Delimiter">
+              <option value="auto">Delimiter: Auto</option>
+              <option value=",">Comma (,)</option>
+              <option value="&#9;">Tab (\t)</option>
+              <option value=";">Semicolon (;)</option>
+            </select>
+          </label>
+        </div>
+
+        <div id="dataset-switcher" class="dataset-switcher" hidden></div>
+        <div id="filename-badge" class="filename-badge" hidden></div>
+      </div>
+
+      <div class="topbar-right">
+        <div id="row-badge" class="row-badge" hidden aria-live="polite"></div>
+
+        <button
+          type="button"
+          id="quality-badge"
+          class="quality-badge"
+          hidden
+          title="Open Data Quality & Gene Guard report"
+          aria-label="Data quality issues"
+        ></button>
+
+        <div class="undo-redo-group" role="group" aria-label="Transform history undo and redo">
+          <button
+            type="button"
+            id="btn-undo"
+            class="icon-btn icon-btn-sm"
+            title="Undo transform (Cmd/Ctrl+Z)"
+            aria-label="Undo transform"
+            disabled
+          >&#8630;</button>
+          <button
+            type="button"
+            id="btn-redo"
+            class="icon-btn icon-btn-sm"
+            title="Redo transform (Cmd/Ctrl+Shift+Z)"
+            aria-label="Redo transform"
+            disabled
+          >&#8631;</button>
+        </div>
+
+        <div class="dropdown-wrap" id="export-dropdown-wrap">
+          <button
+            type="button"
+            id="btn-export-menu"
+            class="btn btn-secondary btn-sm"
+            aria-haspopup="menu"
+            aria-expanded="false"
+            aria-controls="export-menu"
+            disabled
+          >
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M8 2.5V10.5M8 10.5L4.75 7.25M8 10.5L11.25 7.25" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+              <path d="M2.5 11.5V12.5C2.5 13.0523 2.94772 13.5 3.5 13.5H12.5C13.0523 13.5 13.5 13.0523 13.5 12.5V11.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+            </svg>
+            <span>Export</span>
+            <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M4.5 6.5L8 10L11.5 6.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </button>
+          <div id="export-menu" class="dropdown-menu" role="menu" hidden>
+            <button type="button" id="btn-export-csv" class="dropdown-item" role="menuitem">
+              <span>Export Filtered CSV</span>
+              <span class="dropdown-meta">.csv</span>
+            </button>
+            <button type="button" id="btn-export-tsv" class="dropdown-item" role="menuitem">
+              <span>Export Filtered TSV</span>
+              <span class="dropdown-meta">.tsv</span>
+            </button>
+            <div class="dropdown-divider" role="separator"></div>
+            <button type="button" id="btn-export-py" class="dropdown-item" role="menuitem">
+              <span>Export Python Script</span>
+              <span class="dropdown-meta">.py</span>
+            </button>
+            <button type="button" id="btn-export-ipynb" class="dropdown-item" role="menuitem">
+              <span>Export Jupyter Notebook</span>
+              <span class="dropdown-meta">.ipynb</span>
+            </button>
+            <button type="button" id="btn-export-html" class="dropdown-item" role="menuitem">
+              <span>Export Offline HTML Report</span>
+              <span class="dropdown-meta">.html</span>
+            </button>
+            <div class="dropdown-divider" role="separator"></div>
+            <button type="button" id="btn-save-project" class="dropdown-item" role="menuitem">
+              <span>Save Project Bundle</span>
+              <span class="dropdown-meta">.datalens.json</span>
+            </button>
+            <button type="button" id="btn-load-project" class="dropdown-item" role="menuitem">
+              <span>Load Project Bundle</span>
+              <span class="dropdown-meta">.datalens.json</span>
+            </button>
+            <div class="dropdown-divider" role="separator"></div>
+            <button type="button" id="btn-open-join" class="dropdown-item" role="menuitem" disabled>
+              <span>Join Datasets...</span>
+              <span class="dropdown-meta">merge</span>
+            </button>
+            <button type="button" id="btn-open-concat" class="dropdown-item" role="menuitem" disabled>
+              <span>Concatenate Datasets...</span>
+              <span class="dropdown-meta">stack</span>
+            </button>
+          </div>
+          <input type="file" id="project-file-input" accept=".json,.datalens.json,application/json" hidden>
+        </div>
+
+        <div class="split-btn-group">
+          <button
+            type="button"
+            id="btn-copy-code"
+            class="btn btn-secondary btn-sm split-btn-main"
+            disabled
+          >
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M5.5 4.5L2.5 8L5.5 11.5M10.5 4.5L13.5 8L10.5 11.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <span class="btn-code-label">Copy Pandas Code</span>
+          </button>
+          <button
+            type="button"
+            id="btn-view-code"
+            class="btn btn-secondary btn-sm split-btn-icon"
+            title="Inspect generated Pandas code"
+            aria-label="Inspect generated Pandas code"
+            disabled
+          >
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M2 8C3.4 5.2 5.5 3.8 8 3.8C10.5 3.8 12.6 5.2 14 8C12.6 10.8 10.5 12.2 8 12.2C5.5 12.2 3.4 10.8 2 8Z" stroke="currentColor" stroke-width="1.4"/>
+              <circle cx="8" cy="8" r="2" stroke="currentColor" stroke-width="1.4"/>
+            </svg>
+          </button>
+        </div>
+
+        <button
+          type="button"
+          id="btn-command-palette"
+          class="icon-btn icon-btn-sm"
+          title="Command Palette (Cmd/Ctrl+K)"
+          aria-label="Open Command Palette"
+        >&#8984;K</button>
+
+        <button
+          type="button"
+          id="btn-theme-toggle"
+          class="icon-btn icon-btn-sm"
+          aria-pressed="false"
+          title="Toggle Dark / Light theme"
+          aria-label="Toggle Dark or Light theme"
+        ><span class="theme-toggle-label">Light</span></button>
+
+        <button
+          type="button"
+          id="btn-help"
+          class="icon-btn icon-btn-sm"
+          title="Keyboard shortcuts & help (?)"
+          aria-label="Open Help and Shortcuts"
+        >?</button>
+      </div>
+    </header>
+
+    <!-- Progress & Cancel Bar (B41: shown for uploads & ops > 400 ms) -->
+    <div id="progress-bar-wrap" class="progress-bar-wrap" role="status" aria-live="polite" hidden>
+      <div class="progress-bar-inner">
+        <span id="progress-label" class="progress-label">Working...</span>
+        <div class="progress-track">
+          <div id="progress-fill" class="progress-fill"></div>
+        </div>
+        <button type="button" id="btn-cancel-op" class="btn btn-danger-outline btn-xs">Cancel</button>
+      </div>
+    </div>
+
+    <!-- Body Shell -->
+    <div class="body-shell">
+      <!-- Collapsible Sidebar -->
+      <aside id="sidebar" class="sidebar" aria-label="Filter Pipeline, Facets, Transforms, and Column Inspector">
+        <!-- Filter Pipeline Section (B10, B11) -->
+        <section class="sidebar-section filter-section" aria-labelledby="filter-section-heading">
+          <div class="section-header">
+            <h2 id="filter-section-heading" class="section-title">Filter Pipeline</h2>
+            <div class="logic-toggle" role="group" aria-label="Filter combination logic">
+              <button
+                type="button"
+                id="logic-and"
+                class="logic-btn active"
+                aria-pressed="true"
+                disabled
+              >AND</button>
+              <button
+                type="button"
+                id="logic-or"
+                class="logic-btn"
+                aria-pressed="false"
+                disabled
+              >OR</button>
+            </div>
+          </div>
+
+          <div class="filter-actions-row filter-actions-3">
+            <button type="button" id="btn-add-filter" class="btn btn-accent-subtle btn-xs" disabled>
+              + Add Filter
+            </button>
+            <button type="button" id="btn-add-group" class="btn btn-secondary btn-xs" disabled>
+              + Group
+            </button>
+            <button type="button" id="btn-reset-filters" class="btn btn-ghost btn-xs" disabled>
+              Reset All
+            </button>
+          </div>
+
+          <div class="preset-actions-row">
+            <button type="button" id="btn-save-preset" class="btn btn-secondary btn-xs" disabled>
+              Save Preset
+            </button>
+            <button type="button" id="btn-load-preset" class="btn btn-secondary btn-xs" disabled>
+              Load Preset
+            </button>
+            <input
+              type="file"
+              id="preset-file-input"
+              accept=".json,application/json"
+              hidden
+            >
+          </div>
+
+          <div id="filter-list" class="filter-list">
+            <div class="sidebar-placeholder">Upload a dataset to build filters.</div>
+          </div>
+        </section>
+
+        <!-- Interactive Quick Facets Section (B14) -->
+        <section class="sidebar-section facets-section" aria-label="Quick Facets">
+          <details id="facets-drawer" class="sidebar-details" open>
+            <summary class="sidebar-details-summary">
+              <span class="section-title">Quick Facets</span>
+            </summary>
+            <div id="quick-facets-panel" class="quick-facets-panel">
+              <div class="sidebar-placeholder">Upload a dataset for quick facets.</div>
+            </div>
+          </details>
+        </section>
+
+        <!-- Non-Destructive Transforms & Step History Section (B04-B07) -->
+        <section class="sidebar-section transforms-section" aria-label="Transforms and Step History">
+          <details id="transform-drawer" class="sidebar-details">
+            <summary class="sidebar-details-summary">
+              <span class="section-title">Transforms &amp; History</span>
+            </summary>
+            <div id="transform-panel" class="transform-panel">
+              <div id="transform-builder-content" class="transform-builder-content"></div>
+              <div class="recipe-actions-row">
+                <button type="button" id="btn-export-recipe" class="btn btn-secondary btn-xs">Export Recipe</button>
+                <button type="button" id="btn-apply-recipe" class="btn btn-secondary btn-xs">Apply Recipe</button>
+                <input type="file" id="recipe-file-input" accept=".json,application/json" hidden>
+              </div>
+              <div class="step-history-header">Step History</div>
+              <div id="step-history-list" class="step-history-list"></div>
+            </div>
+          </details>
+        </section>
+
+        <!-- Column Inspector Section -->
+        <section id="column-inspector" class="sidebar-section inspector-section" aria-labelledby="inspector-section-heading">
+          <div class="section-header">
+            <h2 id="inspector-section-heading" class="section-title">Column Inspector</h2>
+            <select
+              id="inspector-col-select"
+              class="select-control select-xs inspector-col-select"
+              aria-label="Select column to inspect"
+              hidden
+            ></select>
+          </div>
+
+          <div id="inspector-content" class="inspector-content">
+            <div class="sidebar-placeholder">Click any column header to inspect statistics.</div>
+          </div>
+        </section>
+      </aside>
+
+      <!-- Main Workspace -->
+      <main id="main-workspace" class="main-workspace" role="main">
+        <!-- Error Banner -->
+        <div id="error-banner" class="banner banner-error" role="alert" hidden>
+          <div class="banner-body">
+            <span class="banner-icon" aria-hidden="true">!</span>
+            <span id="error-text" class="banner-text"></span>
+            <span id="error-actions" class="banner-actions" hidden>
+              <button type="button" id="btn-reupload-from-error" class="btn btn-danger-outline btn-xs">
+                Upload File Again
+              </button>
+            </span>
+          </div>
+          <button
+            type="button"
+            id="btn-dismiss-error"
+            class="banner-close"
+            aria-label="Dismiss error"
+            title="Dismiss"
+          >&times;</button>
+        </div>
+
+        <!-- Warning Banner -->
+        <div id="warning-banner" class="banner banner-warning" role="status" hidden>
+          <div class="banner-body">
+            <span class="banner-icon" aria-hidden="true">&#9888;</span>
+            <div id="warning-list" class="warning-list"></div>
+          </div>
+          <button
+            type="button"
+            id="btn-dismiss-warning"
+            class="banner-close"
+            aria-label="Dismiss warnings"
+            title="Dismiss"
+          >&times;</button>
+        </div>
+
+        <!-- Optional Autosave Notice Banner -->
+        <div id="autosave-banner" class="banner banner-info" role="status" hidden>
+          <div class="banner-body">
+            <span class="banner-text">Workspace preferences restored from local browser storage.</span>
+          </div>
+          <button
+            type="button"
+            id="btn-dismiss-autosave"
+            class="banner-close"
+            aria-label="Clear saved session"
+            title="Dismiss"
+          >&times;</button>
+        </div>
+
+        <!-- Empty State (Welcome / Drop Target) -->
+        <section id="empty-state" class="empty-state" aria-label="Upload a dataset">
+          <div class="empty-card">
+            <div class="empty-icon-wrap" aria-hidden="true">
+              <svg width="40" height="40" viewBox="0 0 40 40" fill="none">
+                <rect x="4" y="4" width="32" height="32" rx="8" stroke="#3B82F6" stroke-width="1.8" stroke-dasharray="4 3"/>
+                <path d="M20 26V14M20 14L15 19M20 14L25 19" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+            </div>
+            <h1 class="empty-title">Drop a tabular research file to explore</h1>
+            <p class="empty-subtitle">
+              100% local, privacy-first analysis for CSV, TSV, TXT, Excel (.xlsx), Parquet, JSON, and .gz datasets up to 1 GB.
+            </p>
+            <div class="empty-actions">
+              <button type="button" id="btn-empty-upload" class="btn btn-primary">
+                Choose File
+              </button>
+              <button type="button" id="btn-empty-load-sample" class="btn btn-secondary">
+                Load Sample Dataset
+              </button>
+              <button type="button" id="btn-empty-load-project" class="btn btn-secondary">
+                Load Project
+              </button>
+              <button type="button" id="btn-start-tour" class="btn btn-ghost">
+                Quick Tour
+              </button>
+            </div>
+            <div class="empty-hints">
+              <span class="hint-chip">Nested AND/OR filters &amp; Quick Facets</span>
+              <span class="hint-chip">Gene Guard &amp; Data Quality</span>
+              <span class="hint-chip">14 Statistical Tests + Assumptions</span>
+              <span class="hint-chip">16 Publication Charts + 600 DPI Studio</span>
+              <span class="hint-chip">Reproducible .py / .ipynb / HTML</span>
+            </div>
+          </div>
+        </section>
+
+        <!-- Active Dataset Workspace -->
+        <section id="dataset-workspace" class="dataset-workspace" hidden>
+          <!-- Workspace Tabs -->
+          <div class="workspace-tabs" role="tablist" aria-label="Workspace views">
+            <button
+              type="button"
+              id="tab-table"
+              class="tab-btn active"
+              role="tab"
+              aria-selected="true"
+              aria-controls="panel-table"
+            >
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <rect x="2" y="2.5" width="12" height="11" rx="1.5" stroke="currentColor" stroke-width="1.4"/>
+                <line x1="2" y1="6" x2="14" y2="6" stroke="currentColor" stroke-width="1.4"/>
+                <line x1="6.5" y1="6" x2="6.5" y2="13.5" stroke="currentColor" stroke-width="1.4"/>
+              </svg>
+              <span>Data Table</span>
+            </button>
+
+            <button
+              type="button"
+              id="tab-quality"
+              class="tab-btn"
+              role="tab"
+              aria-selected="false"
+              aria-controls="panel-quality"
+            >
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M8 2L13 4.2V8.2C13 11.2 10.8 13.4 8 14.3C5.2 13.4 3 11.2 3 8.2V4.2L8 2Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>
+                <path d="M5.7 8.2L7.3 9.8L10.5 6.4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+              <span>Quality</span>
+            </button>
+
+            <button
+              type="button"
+              id="tab-stats"
+              class="tab-btn"
+              role="tab"
+              aria-selected="false"
+              aria-controls="panel-stats"
+            >
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M2.5 13.5V10M6 13.5V6.5M9.5 13.5V4M13 13.5V8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+              </svg>
+              <span>Statistics</span>
+            </button>
+
+            <button
+              type="button"
+              id="tab-visualize"
+              class="tab-btn"
+              role="tab"
+              aria-selected="false"
+              aria-controls="panel-visualize"
+            >
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M2.5 13.5V2.5M2.5 13.5H13.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+                <circle cx="6" cy="9.5" r="1.4" fill="currentColor"/>
+                <circle cx="9.2" cy="6.2" r="1.4" fill="currentColor"/>
+                <circle cx="12.2" cy="4.8" r="1.4" fill="currentColor"/>
+              </svg>
+              <span>Visualize</span>
+            </button>
+
+            <button
+              type="button"
+              id="tab-composer"
+              class="tab-btn"
+              role="tab"
+              aria-selected="false"
+              aria-controls="panel-composer"
+            >
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <rect x="2" y="2.5" width="5" height="5" rx="1" stroke="currentColor" stroke-width="1.3"/>
+                <rect x="9" y="2.5" width="5" height="5" rx="1" stroke="currentColor" stroke-width="1.3"/>
+                <rect x="2" y="9" width="12" height="4.5" rx="1" stroke="currentColor" stroke-width="1.3"/>
+              </svg>
+              <span>Composer</span>
+              <span id="composer-badge" class="tab-count-badge" hidden></span>
+            </button>
+          </div>
+
+          <!-- Panel 1: Data Table (B12, B13, B15) -->
+          <div id="panel-table" class="tab-panel panel-table" role="tabpanel" aria-labelledby="tab-table">
+            <div class="table-toolbar">
+              <div class="table-toolbar-left">
+                <div class="popover-wrap" id="columns-popover-wrap">
+                  <button
+                    type="button"
+                    id="btn-columns-toggle"
+                    class="btn btn-secondary btn-xs"
+                    aria-haspopup="true"
+                    aria-expanded="false"
+                    aria-controls="columns-popover"
+                  >
+                    <span>Columns</span>
+                  </button>
+                  <div id="columns-popover" class="columns-popover" hidden>
+                    <div class="columns-popover-header">
+                      <span class="columns-popover-title">Visible Columns</span>
+                      <div class="columns-popover-bulk">
+                        <button type="button" id="btn-cols-show-all" class="link-btn">Show All</button>
+                        <span class="bulk-sep" aria-hidden="true">&middot;</span>
+                        <button type="button" id="btn-cols-hide-all" class="link-btn">Hide All</button>
+                      </div>
+                    </div>
+                    <div class="columns-popover-note">Display only &mdash; exports always include all columns.</div>
+                    <div id="columns-checklist" class="columns-checklist"></div>
+                  </div>
+                </div>
+
+                <div class="table-search-wrap">
+                  <input
+                    type="search"
+                    id="table-global-search"
+                    class="text-input table-search-input"
+                    placeholder="Search table..."
+                    aria-label="Global table search"
+                    autocomplete="off"
+                    spellcheck="false"
+                  >
+                  <label class="compact-check" for="search-visible-only" title="Restrict search to visible columns only">
+                    <input type="checkbox" id="search-visible-only">
+                    <span>Visible only</span>
+                  </label>
+                </div>
+
+                <label class="page-size-wrap" for="page-size-select">
+                  <span class="toolbar-label">Rows:</span>
+                  <select id="page-size-select" class="select-control select-xs" aria-label="Rows per page">
+                    <option value="50" selected>50 / page</option>
+                    <option value="100">100 / page</option>
+                  </select>
+                </label>
+
+                <label class="compact-check" for="table-virtual-toggle" title="Switch to high-speed virtual scrolling viewport">
+                  <input type="checkbox" id="table-virtual-toggle">
+                  <span>Virtual</span>
+                </label>
+
+                <button
+                  type="button"
+                  id="btn-toggle-sparklines"
+                  class="btn btn-ghost btn-xs active"
+                  aria-pressed="true"
+                  title="Toggle inline column-header micro-profile sparklines"
+                >Sparklines</button>
+
+                <button
+                  type="button"
+                  id="btn-copy-cells"
+                  class="btn btn-ghost btn-xs"
+                  title="Copy selected cells or visible rows as TSV (Ctrl/Cmd+C)"
+                >Copy TSV</button>
+
+                <div id="table-loading" class="loading-indicator" hidden aria-live="polite">
+                  <span class="spinner" aria-hidden="true"></span>
+                  <span>Loading...</span>
+                </div>
+              </div>
+
+              <div class="pagination-controls" role="navigation" aria-label="Table pagination">
+                <button type="button" id="btn-page-first" class="btn btn-secondary btn-xs page-btn" title="First page" aria-label="First page" disabled>&laquo;</button>
+                <button type="button" id="btn-page-prev" class="btn btn-secondary btn-xs page-btn" title="Previous page" aria-label="Previous page" disabled>&lsaquo;</button>
+                <span id="pagination-info" class="pagination-info">Page 0 of 0</span>
+                <button type="button" id="btn-page-next" class="btn btn-secondary btn-xs page-btn" title="Next page" aria-label="Next page" disabled>&rsaquo;</button>
+                <button type="button" id="btn-page-last" class="btn btn-secondary btn-xs page-btn" title="Last page" aria-label="Last page" disabled>&raquo;</button>
+              </div>
+            </div>
+
+            <div id="table-sort-bar" class="table-sort-bar" hidden></div>
+
+            <div id="table-scroll" class="table-scroll" tabindex="0">
+              <table id="data-table" class="data-table">
+                <thead id="table-head"></thead>
+                <tbody id="table-body"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- Panel 2: Data Quality & Extended Gene Guard (B08, B09) -->
+          <div id="panel-quality" class="tab-panel panel-quality" role="tabpanel" aria-labelledby="tab-quality" hidden>
+            <div id="quality-content" class="quality-content"></div>
+          </div>
+
+          <!-- Panel 3: Statistics Workbench (B16-B21, B25) -->
+          <div id="panel-stats" class="tab-panel panel-stats" role="tabpanel" aria-labelledby="tab-stats" hidden>
+            <div class="stats-workbench-grid">
+              <div id="stats-controls" class="stats-controls-pane"></div>
+              <div id="stats-results" class="stats-results-pane"></div>
+            </div>
+          </div>
+
+          <!-- Panel 4: Visualize & Publication Studio (B22-B34) -->
+          <div id="panel-visualize" class="tab-panel panel-visualize" role="tabpanel" aria-labelledby="tab-visualize" hidden>
+            <div id="viz-controls" class="viz-controls">
+              <div class="viz-controls-primary">
+                <label class="viz-field" for="chart-type-select">
+                  <span class="viz-field-label">Chart</span>
+                  <select id="chart-type-select" class="select-control select-xs" aria-label="Chart type">
+                    <option value="scatter">Scatter Plot</option>
+                    <option value="volcano">Volcano Plot</option>
+                    <option value="ma">MA Plot</option>
+                    <option value="histogram">Histogram</option>
+                    <option value="box">Box Plot</option>
+                    <option value="violin">Violin / Raincloud</option>
+                    <option value="strip">Strip / Swarm</option>
+                    <option value="density">Density (KDE)</option>
+                    <option value="ecdf">ECDF Curve</option>
+                    <option value="qq">Q-Q Normality Plot</option>
+                    <option value="bar">Bar Chart (Top N)</option>
+                    <option value="line">Line / Time-Course</option>
+                    <option value="correlation">Correlation Heatmap</option>
+                    <option value="splom">Scatter Matrix (SPLOM)</option>
+                    <option value="pca">PCA Biplot + Scree</option>
+                    <option value="clustered_heatmap">Clustered Heatmap</option>
+                  </select>
+                </label>
+
+                <div id="viz-param-controls" class="viz-param-controls"></div>
+              </div>
+
+              <div class="viz-actions">
+                <label class="toggle-switch" for="pub-mode-toggle" title="High-contrast white background and colorblind-safe Okabe-Ito palette for papers">
+                  <input type="checkbox" id="pub-mode-toggle">
+                  <span class="toggle-track" aria-hidden="true"></span>
+                  <span class="toggle-label">Publication Mode</span>
+                </label>
+
+                <button type="button" id="btn-pin-composer" class="btn btn-accent-subtle btn-xs" disabled title="Pin current chart to Figure Composer">
+                  Pin Panel
+                </button>
+                <button type="button" id="btn-export-svg" class="btn btn-secondary btn-xs" disabled>
+                  Export SVG
+                </button>
+                <button type="button" id="btn-export-png" class="btn btn-secondary btn-xs" disabled>
+                  Export PNG
+                </button>
+              </div>
+            </div>
+
+            <details id="viz-advanced-panel" class="viz-advanced-panel">
+              <summary class="viz-advanced-summary">Publication Studio &amp; Advanced Options (Labels, Error Bars, Facets, Journal Presets, Palette, CVD Preview)</summary>
+              <div id="viz-advanced-body" class="viz-advanced-body"></div>
+            </details>
+
+            <div id="viz-de-bar" class="viz-de-bar" hidden></div>
+            <div id="viz-warnings" class="viz-warnings" hidden aria-live="polite"></div>
+            <div id="viz-status" class="viz-status" hidden aria-live="polite"></div>
+            <div id="viz-brush-drawer" class="viz-brush-drawer" hidden></div>
+
+            <div id="viz-canvas-wrap" class="viz-canvas-wrap">
+              <div id="viz-canvas" class="viz-canvas"></div>
+            </div>
+
+            <div id="viz-companion-panel" class="viz-companion-panel" hidden></div>
+          </div>
+
+          <!-- Panel 5: Multi-Panel Figure Composer (B33) -->
+          <div id="panel-composer" class="tab-panel panel-composer" role="tabpanel" aria-labelledby="tab-composer" hidden></div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Window Drag-and-Drop Overlay -->
+  <div id="drop-overlay" class="drop-overlay" hidden aria-hidden="true">
+    <div class="drop-overlay-box">
+      <svg width="44" height="44" viewBox="0 0 40 40" fill="none">
+        <path d="M20 27V13M20 13L14.5 18.5M20 13L25.5 18.5" stroke="#3B82F6" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+      <div class="drop-overlay-title">Drop file to load in DataLens</div>
+      <div class="drop-overlay-sub">Supported: .csv, .tsv, .txt, .xlsx, .parquet, .json, .gz (up to 1 GB)</div>
+    </div>
+  </div>
+
+  <!-- Import Preview & Type Overrides Modal (B02) -->
+  <div id="import-preview-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="import-preview-title" hidden>
+    <div class="modal-dialog modal-dialog-wide">
+      <div class="modal-header">
+        <div>
+          <h2 id="import-preview-title" class="modal-title">Import Preview</h2>
+          <p class="modal-subtitle">Inspect detected schema, pick Excel sheet, or override column types before importing.</p>
+        </div>
+        <button type="button" id="btn-import-preview-close" class="icon-btn" aria-label="Close preview modal" title="Close">&times;</button>
+      </div>
+      <div id="import-preview-body" class="modal-body modal-body-scroll"></div>
+      <div class="modal-footer">
+        <span class="modal-status">Original values are preserved non-destructively.</span>
+        <div class="modal-footer-actions">
+          <button type="button" id="btn-import-preview-cancel" class="btn btn-secondary btn-sm">Cancel</button>
+          <button type="button" id="btn-import-preview-confirm" class="btn btn-primary btn-sm">Confirm Import</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Join Datasets Modal (B03) -->
+  <div id="join-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="join-modal-title" hidden>
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <div>
+          <h2 id="join-modal-title" class="modal-title">Join Datasets</h2>
+          <p class="modal-subtitle">Merge two workspace tables by key column(s) into a new derived dataset.</p>
+        </div>
+        <button type="button" id="btn-join-close" class="icon-btn" aria-label="Close join modal" title="Close">&times;</button>
+      </div>
+      <div id="join-modal-body" class="modal-body modal-body-scroll"></div>
+      <div class="modal-footer">
+        <span class="modal-status">Parent tables remain untouched.</span>
+        <div class="modal-footer-actions">
+          <button type="button" id="btn-join-cancel" class="btn btn-secondary btn-sm">Cancel</button>
+          <button type="button" id="btn-join-apply" class="btn btn-primary btn-sm">Apply Join</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Concatenate Datasets Modal (B03) -->
+  <div id="concat-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="concat-modal-title" hidden>
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <div>
+          <h2 id="concat-modal-title" class="modal-title">Concatenate Datasets</h2>
+          <p class="modal-subtitle">Stack rows across multiple workspace tables vertically.</p>
+        </div>
+        <button type="button" id="btn-concat-close" class="icon-btn" aria-label="Close concat modal" title="Close">&times;</button>
+      </div>
+      <div id="concat-modal-body" class="modal-body modal-body-scroll"></div>
+      <div class="modal-footer">
+        <span class="modal-status">Creates a new derived workspace table.</span>
+        <div class="modal-footer-actions">
+          <button type="button" id="btn-concat-cancel" class="btn btn-secondary btn-sm">Cancel</button>
+          <button type="button" id="btn-concat-apply" class="btn btn-primary btn-sm">Apply Concatenate</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Reproducible Code Modal (v1 & v2) -->
+  <div id="code-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="code-modal-title" hidden>
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <div>
+          <h2 id="code-modal-title" class="modal-title">Reproducible Pandas Code</h2>
+          <p class="modal-subtitle">Standalone Python script matching your active pipeline, filters, and sort order.</p>
+        </div>
+        <button type="button" id="btn-code-modal-close" class="icon-btn" aria-label="Close modal" title="Close">&times;</button>
+      </div>
+      <div class="modal-body">
+        <textarea
+          id="code-modal-text"
+          class="code-textarea"
+          readonly
+          spellcheck="false"
+          aria-label="Generated Python Pandas code"
+        ></textarea>
+      </div>
+      <div class="modal-footer">
+        <span id="code-modal-status" class="modal-status" aria-live="polite"></span>
+        <div class="modal-footer-actions">
+          <button type="button" id="btn-code-modal-copy" class="btn btn-primary btn-sm">Copy Code</button>
+          <button type="button" id="btn-code-modal-done" class="btn btn-secondary btn-sm">Close</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Command Palette Modal (Cmd/Ctrl+K, B42) -->
+  <div id="command-palette-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-label="Command Palette" hidden>
+    <div class="modal-dialog modal-dialog-palette">
+      <div class="palette-search-row">
+        <input
+          type="text"
+          id="command-palette-input"
+          class="palette-input"
+          placeholder="Type a command, column name, chart type, or statistical test..."
+          aria-label="Search commands"
+          autocomplete="off"
+          spellcheck="false"
+        >
+        <button type="button" id="btn-palette-close" class="icon-btn" aria-label="Close command palette" title="Close">&times;</button>
+      </div>
+      <div id="command-palette-list" class="palette-list" role="listbox" aria-label="Available commands"></div>
+    </div>
+  </div>
+
+  <!-- In-App Help & Keyboard Shortcuts Modal (B39, B42) -->
+  <div id="help-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="help-modal-title" hidden>
+    <div class="modal-dialog modal-dialog-wide">
+      <div class="modal-header">
+        <div>
+          <h2 id="help-modal-title" class="modal-title">DataLens Guide &amp; Shortcuts</h2>
+          <p class="modal-subtitle">Keyboard shortcuts, Safe AST expression syntax, statistical assumptions, and journal specs.</p>
+        </div>
+        <button type="button" id="btn-help-close" class="icon-btn" aria-label="Close help modal" title="Close">&times;</button>
+      </div>
+      <div id="help-modal-content" class="modal-body modal-body-scroll"></div>
+      <div class="modal-footer">
+        <button type="button" id="btn-help-replay-tour" class="btn btn-accent-subtle btn-sm">Replay Quick Tour</button>
+        <div class="modal-footer-actions">
+          <button type="button" id="btn-help-done" class="btn btn-primary btn-sm">Done</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Non-Blocking Skippable Interactive Tour Popover (B39) -->
+  <div id="tour-popover" class="tour-popover" role="region" aria-label="DataLens Quick Tour" hidden></div>
+
+  <!-- Toast Container -->
+  <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="true"></div>
+
+  <script src="./mode.js"></script>
+  <script src="./vendor/plotly-2.35.2.min.js"></script>
+  <script type="module" src="./js/main.js"></script>
+</body>
+</html>

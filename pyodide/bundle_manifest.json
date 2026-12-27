@@ -1,0 +1,30 @@
+{
+  "pyodide_version": "314.0.8",
+  "packages": [
+    "numpy",
+    "pandas",
+    "scipy",
+    "statsmodels",
+    "pydantic",
+    "pyarrow"
+  ],
+  "extra_wheels": [
+    "wheels/et_xmlfile-2.0.0-py3-none-any.whl",
+    "wheels/openpyxl-3.1.5-py2.py3-none-any.whl"
+  ],
+  "files": [
+    "backend/__init__.py",
+    "backend/browser_api.py",
+    "backend/codegen.py",
+    "backend/filters.py",
+    "backend/ingest.py",
+    "backend/models.py",
+    "backend/plots.py",
+    "backend/quality.py",
+    "backend/reports.py",
+    "backend/stats.py",
+    "backend/store.py",
+    "backend/transforms.py",
+    "sample_data/research_sample.tsv"
+  ]
+}
