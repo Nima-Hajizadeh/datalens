@@ -1100,73 +1100,81 @@ def run_power_analysis(
     solved_power: Optional[float] = power
     solved_eff: Optional[float] = eff
 
-    if test_type == "two_sample_t":
-        eng = TTestIndPower()
-        if solve_for == "sample_size":
-            solved_n = float(eng.solve_power(effect_size=eff, alpha=alpha, power=power, ratio=ratio, alternative=alternative))
-        elif solve_for == "power":
-            solved_power = float(eng.power(effect_size=eff, nobs1=n_per_group, alpha=alpha, ratio=ratio, alternative=alternative))
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"), warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        if test_type == "two_sample_t":
+            eng = TTestIndPower()
+            if solve_for == "sample_size":
+                solved_n = float(eng.solve_power(effect_size=eff, alpha=alpha, power=power, ratio=ratio, alternative=alternative))
+            elif solve_for == "power":
+                solved_power = float(eng.power(effect_size=eff, nobs1=n_per_group, alpha=alpha, ratio=ratio, alternative=alternative))
+            else:
+                solved_eff = float(eng.solve_power(nobs1=n_per_group, alpha=alpha, power=power, ratio=ratio, alternative=alternative))
+            power_fn = lambda nn: float(eng.power(effect_size=solved_eff, nobs1=nn, alpha=alpha, ratio=ratio, alternative=alternative))
+        elif test_type == "paired_t":
+            eng = TTestPower()
+            if solve_for == "sample_size":
+                solved_n = float(eng.solve_power(effect_size=eff, alpha=alpha, power=power, alternative=alternative))
+            elif solve_for == "power":
+                solved_power = float(eng.power(effect_size=eff, nobs=n_per_group, alpha=alpha, alternative=alternative))
+            else:
+                solved_eff = float(eng.solve_power(nobs=n_per_group, alpha=alpha, power=power, alternative=alternative))
+            power_fn = lambda nn: float(eng.power(effect_size=solved_eff, nobs=nn, alpha=alpha, alternative=alternative))
+        elif test_type == "one_way_anova":
+            if k_groups < 2:
+                raise BioAssayError("k_groups must be >= 2 for One-Way ANOVA power analysis.")
+            eng = FTestAnovaPower()
+            if solve_for == "sample_size":
+                total_n = float(eng.solve_power(effect_size=eff, alpha=alpha, power=power, k_groups=k_groups))
+                solved_n = total_n / k_groups if math.isfinite(total_n) else float("nan")
+            elif solve_for == "power":
+                solved_power = float(eng.power(effect_size=eff, nobs=n_per_group * k_groups, alpha=alpha, k_groups=k_groups))
+            else:
+                solved_eff = float(eng.solve_power(nobs=n_per_group * k_groups, alpha=alpha, power=power, k_groups=k_groups))
+            power_fn = lambda nn: float(eng.power(effect_size=solved_eff, nobs=nn * k_groups, alpha=alpha, k_groups=k_groups))
+        elif test_type == "two_proportion":
+            eng = NormalIndPower()
+            if solve_for == "sample_size":
+                solved_n = float(eng.solve_power(effect_size=eff, alpha=alpha, power=power, ratio=ratio, alternative=alternative))
+            elif solve_for == "power":
+                solved_power = float(eng.power(effect_size=eff, nobs1=n_per_group, alpha=alpha, ratio=ratio, alternative=alternative))
+            else:
+                solved_eff = float(eng.solve_power(nobs1=n_per_group, alpha=alpha, power=power, ratio=ratio, alternative=alternative))
+            power_fn = lambda nn: float(eng.power(effect_size=solved_eff, nobs1=nn, alpha=alpha, ratio=ratio, alternative=alternative))
+        elif test_type == "correlation":
+            # Exact Fisher-z approximation: z_r = atanh(r), SE = 1 / sqrt(n - 3)
+            z_a = float(scipy_stats.norm.ppf(1.0 - (alpha / 2.0 if alternative == "two-sided" else alpha)))
+            if solve_for == "sample_size":
+                if eff >= 1.0:
+                    raise BioAssayError("Correlation |r| must lie strictly in (0, 1).")
+                z_b = float(scipy_stats.norm.ppf(power))
+                z_r = math.atanh(eff)
+                solved_n = ((z_a + z_b) / z_r) ** 2 + 3.0
+            elif solve_for == "power":
+                if eff >= 1.0:
+                    raise BioAssayError("Correlation |r| must lie strictly in (0, 1).")
+                z_r = math.atanh(eff)
+                solved_power = float(scipy_stats.norm.cdf(z_r * math.sqrt(max(n_per_group - 3, 1)) - z_a))
+            else:
+                z_b = float(scipy_stats.norm.ppf(power))
+                solved_eff = math.tanh((z_a + z_b) / math.sqrt(max(n_per_group - 3, 1)))
+            power_fn = lambda nn: float(scipy_stats.norm.cdf(math.atanh(min(max(solved_eff or 0.1, 1e-4), 0.9999)) * math.sqrt(max(nn - 3, 1)) - z_a))
         else:
-            solved_eff = float(eng.solve_power(nobs1=n_per_group, alpha=alpha, power=power, ratio=ratio, alternative=alternative))
-        power_fn = lambda nn: float(eng.power(effect_size=solved_eff, nobs1=nn, alpha=alpha, ratio=ratio, alternative=alternative))
-    elif test_type == "paired_t":
-        eng = TTestPower()
-        if solve_for == "sample_size":
-            solved_n = float(eng.solve_power(effect_size=eff, alpha=alpha, power=power, alternative=alternative))
-        elif solve_for == "power":
-            solved_power = float(eng.power(effect_size=eff, nobs=n_per_group, alpha=alpha, alternative=alternative))
-        else:
-            solved_eff = float(eng.solve_power(nobs=n_per_group, alpha=alpha, power=power, alternative=alternative))
-        power_fn = lambda nn: float(eng.power(effect_size=solved_eff, nobs=nn, alpha=alpha, alternative=alternative))
-    elif test_type == "one_way_anova":
-        if k_groups < 2:
-            raise BioAssayError("k_groups must be >= 2 for One-Way ANOVA power analysis.")
-        eng = FTestAnovaPower()
-        if solve_for == "sample_size":
-            total_n = float(eng.solve_power(effect_size=eff, alpha=alpha, power=power, k_groups=k_groups))
-            solved_n = total_n / k_groups
-        elif solve_for == "power":
-            solved_power = float(eng.power(effect_size=eff, nobs=n_per_group * k_groups, alpha=alpha, k_groups=k_groups))
-        else:
-            solved_eff = float(eng.solve_power(nobs=n_per_group * k_groups, alpha=alpha, power=power, k_groups=k_groups))
-        power_fn = lambda nn: float(eng.power(effect_size=solved_eff, nobs=nn * k_groups, alpha=alpha, k_groups=k_groups))
-    elif test_type == "two_proportion":
-        eng = NormalIndPower()
-        if solve_for == "sample_size":
-            solved_n = float(eng.solve_power(effect_size=eff, alpha=alpha, power=power, ratio=ratio, alternative=alternative))
-        elif solve_for == "power":
-            solved_power = float(eng.power(effect_size=eff, nobs1=n_per_group, alpha=alpha, ratio=ratio, alternative=alternative))
-        else:
-            solved_eff = float(eng.solve_power(nobs1=n_per_group, alpha=alpha, power=power, ratio=ratio, alternative=alternative))
-        power_fn = lambda nn: float(eng.power(effect_size=solved_eff, nobs1=nn, alpha=alpha, ratio=ratio, alternative=alternative))
-    elif test_type == "correlation":
-        # Exact Fisher-z approximation: z_r = atanh(r), SE = 1 / sqrt(n - 3)
-        z_a = float(scipy_stats.norm.ppf(1.0 - (alpha / 2.0 if alternative == "two-sided" else alpha)))
-        if solve_for == "sample_size":
-            if eff >= 1.0:
-                raise BioAssayError("Correlation |r| must lie strictly in (0, 1).")
-            z_b = float(scipy_stats.norm.ppf(power))
-            z_r = math.atanh(eff)
-            solved_n = ((z_a + z_b) / z_r) ** 2 + 3.0
-        elif solve_for == "power":
-            if eff >= 1.0:
-                raise BioAssayError("Correlation |r| must lie strictly in (0, 1).")
-            z_r = math.atanh(eff)
-            solved_power = float(scipy_stats.norm.cdf(z_r * math.sqrt(max(n_per_group - 3, 1)) - z_a))
-        else:
-            z_b = float(scipy_stats.norm.ppf(power))
-            solved_eff = math.tanh((z_a + z_b) / math.sqrt(max(n_per_group - 3, 1)))
-        power_fn = lambda nn: float(scipy_stats.norm.cdf(math.atanh(min(max(solved_eff or 0.1, 1e-4), 0.9999)) * math.sqrt(max(nn - 3, 1)) - z_a))
-    else:
-        raise BioAssayError(f"Unsupported power test_type {test_type!r}.")
+            raise BioAssayError(f"Unsupported power test_type {test_type!r}.")
 
-    n_ceil = int(math.ceil(solved_n)) if (solved_n is not None and math.isfinite(solved_n)) else 10
-    n_ceil = max(n_ceil, 3 if test_type != "correlation" else 4)
+        min_n = 3 if test_type != "correlation" else 4
+        if solve_for == "sample_size" and (solved_n is None or not math.isfinite(solved_n)):
+            # Strong effect sizes can exceed target power even at the minimum valid n_per_group
+            if solved_eff is not None and math.isfinite(solved_eff) and power is not None and power_fn(min_n) >= power:
+                solved_n = float(min_n)
 
-    # Power vs n curve
-    n_grid_max = max(n_ceil * 2, 20)
-    n_grid = sorted(set(int(round(v)) for v in np.linspace(3 if test_type != "correlation" else 5, n_grid_max, 25)))
-    curve_power = [safe_float(min(max(power_fn(nn), 0.0), 1.0)) for nn in n_grid]
+        n_ceil = int(math.ceil(solved_n)) if (solved_n is not None and math.isfinite(solved_n)) else 10
+        n_ceil = max(n_ceil, min_n)
+
+        # Power vs n curve
+        n_grid_max = max(n_ceil * 2, 20)
+        n_grid = sorted(set(int(round(v)) for v in np.linspace(3 if test_type != "correlation" else 5, n_grid_max, 25)))
+        curve_power = [safe_float(min(max(power_fn(nn), 0.0), 1.0)) for nn in n_grid]
 
     # Attrition-adjusted biological replicate table (10%, 15%, 20% loss buffer)
     attrition_table = [

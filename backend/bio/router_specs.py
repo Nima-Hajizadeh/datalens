@@ -678,8 +678,12 @@ def generate_bio_python_snippet(analysis_type: str, params: Mapping[str, Any]) -
     if analysis_type == "standard_curve":
         conc_col = _p_str(p, "conc_col")
         sig_col = _p_str(p, "signal_col")
+        st_col = _p_opt_str(p, "sample_type_col")
+        std_lbl = _p_str(p, "standard_label", "standard").strip().lower()
+        unk_lbl = _p_str(p, "unknown_label", "unknown").strip().lower()
         model = _p_str(p, "model", "linear")
         dil = _p_float(p, "default_dilution", 1.0)
+        pos_c = " & (_c > 0)" if model in ("4pl", "5pl") else ""
         lines = [
             f"# Reproducible Standard Curve (model={model!r}) & Back-Calculation",
             "import numpy as np",
@@ -688,9 +692,22 @@ def generate_bio_python_snippet(analysis_type: str, params: Mapping[str, Any]) -
             f"_c = pd.to_numeric(df_filtered[{conc_col!r}], errors='coerce').to_numpy(dtype=float)",
             f"_y = pd.to_numeric(df_filtered[{sig_col!r}], errors='coerce').to_numpy(dtype=float)",
             f"_dil = {dil!r}",
-            "_sm = np.isfinite(_c) & np.isfinite(_y)" + (" & (_c > 0)" if model in ("4pl", "5pl") else ""),
-            "_um = (~np.isfinite(_c)) & np.isfinite(_y)",
         ]
+        if st_col:
+            lines.extend(
+                [
+                    f"_st = df_filtered[{st_col!r}].astype(str).str.strip().str.lower().to_numpy()",
+                    f"_sm = (_st == {std_lbl!r}) & np.isfinite(_c) & np.isfinite(_y){pos_c}",
+                    f"_um = (_st == {unk_lbl!r}) & np.isfinite(_y)",
+                ]
+            )
+        else:
+            lines.extend(
+                [
+                    f"_sm = np.isfinite(_c) & np.isfinite(_y){pos_c}",
+                    "_um = (~np.isfinite(_c)) & np.isfinite(_y)",
+                ]
+            )
         if model == "linear":
             lines.extend(
                 [
@@ -713,7 +730,7 @@ def generate_bio_python_snippet(analysis_type: str, params: Mapping[str, Any]) -
                     "def _f4(th, lx): return th[0] + (th[1] - th[0]) / (1.0 + np.power(10.0, np.clip((lx - th[2]) * th[3], -300, 300)))",
                     "_res = optimize.least_squares(lambda th: _f4(th, _lx) - _sy, [float(np.min(_sy)), float(np.max(_sy)), float(np.median(_lx)), -1.0], method='trf', ftol=1e-12, xtol=1e-12, gtol=1e-12)",
                     "_b, _t, _lc, _h = [float(v) for v in _res.x]",
-                    "_bc = [float((10.0 ** (_lc + np.log10((_t - _b) / (yv - _b) - 1.0) / _h)) * _dil) for yv in _y[_um] if (_t - _b) / (yv - _b) > 1.0]",
+                    "_bc = [float((10.0 ** (_lc + np.log10((_t - _b) / (yv - _b) - 1.0) / _h)) * _dil) for yv in _y[_um] if abs(yv - _b) > 1e-12 and (_t - _b) / (yv - _b) > 1.0]",
                     "bio_result = {'bottom': _b, 'top': _t, 'ec50': float(10.0 ** _lc), 'hill_slope': _h, 'unknown_adjusted': _bc}",
                 ]
             )
@@ -752,8 +769,10 @@ def generate_bio_python_snippet(analysis_type: str, params: Mapping[str, Any]) -
         t_col = _p_str(p, "time_col")
         v_col = _p_str(p, "value_col")
         model = _p_str(p, "model", "gompertz")
+        y_scale = _p_str(p, "y_scale", "ln")
+        td_expr = "math.log10(2.0) / _mu" if y_scale == "log10" else "math.log(2.0) / _mu"
         lines = [
-            f"# Reproducible Zwietering (1990) Growth Curve (model={model!r})",
+            f"# Reproducible Zwietering (1990) Growth Curve (model={model!r}, y_scale={y_scale!r})",
             "import math, numpy as np, pandas as pd",
             "from scipy import optimize",
             f"_t = pd.to_numeric(df_filtered[{t_col!r}], errors='coerce').to_numpy(dtype=float)",
@@ -767,7 +786,7 @@ def generate_bio_python_snippet(analysis_type: str, params: Mapping[str, Any]) -
             "_a0 = max(float(np.max(_y) - np.min(_y)), 1e-4); _tspan = max(float(_t[-1] - _t[0]), 1e-4)",
             "_res = optimize.least_squares(lambda th: _fg(th, _t) - _y, [float(_y[0]), _a0, _a0 / (0.3 * _tspan), float(_t[0] + 0.1 * _tspan)], bounds=([-np.inf, 1e-9, 1e-9, -np.inf], [np.inf, np.inf, np.inf, np.inf]), method='trf', ftol=1e-12, xtol=1e-12, gtol=1e-12)",
             "_y0, _a, _mu, _lam = [float(v) for v in _res.x]",
-            "bio_result = {'y0': _y0, 'amplitude_a': _a, 'carrying_capacity_k': _y0 + _a, 'mu_max': _mu, 'lag_phase_lambda': _lam, 'doubling_time': math.log(2.0) / _mu, 'auc_empirical': float(np.trapezoid(_y, _t))}",
+            f"bio_result = {{'y0': _y0, 'amplitude_a': _a, 'carrying_capacity_k': _y0 + _a, 'mu_max': _mu, 'lag_phase_lambda': _lam, 'doubling_time': {td_expr}, 'auc_empirical': float(np.trapezoid(_y, _t))}}",
         ]
         return "\n".join(lines) + "\n"
 
@@ -831,27 +850,33 @@ def generate_bio_python_snippet(analysis_type: str, params: Mapping[str, Any]) -
         sm_wt = {"mantel_cox": None, "gehan_breslow": "gb", "tarone_ware": "tw"}.get(wt)
         lines = [
             f"# Reproducible Kaplan-Meier & Log-Rank Survival Analysis (method={wt!r})",
-            "import numpy as np, pandas as pd",
+            "import math, warnings, numpy as np, pandas as pd",
             "from statsmodels.duration.survfunc import SurvfuncRight, survdiff",
             f"_t = pd.to_numeric(df_filtered[{t_col!r}], errors='coerce').to_numpy(dtype=float)",
             f"_e = pd.to_numeric(df_filtered[{e_col!r}], errors='coerce').to_numpy(dtype=float)",
             "_m = np.isfinite(_t) & (_t >= 0) & np.isfinite(_e)",
+            "def _km_med(_tg, _eg):",
+            "    with np.errstate(divide='ignore', invalid='ignore'), warnings.catch_warnings():",
+            "        warnings.simplefilter('ignore')",
+            "        _q = float(SurvfuncRight(_tg, _eg).quantile(0.5))",
+            "    return _q if math.isfinite(_q) else None",
         ]
         if g_col:
             lines.extend(
                 [
                     f"_g = df_filtered[{g_col!r}].astype(str).to_numpy()",
                     "_m = _m & df_filtered[" + repr(g_col) + "].notna().to_numpy()",
-                    f"_chi2, _p = survdiff(_t[_m], _e[_m].astype(int), _g[_m], weight_type={sm_wt!r})",
-                    "_meds = {grp: float(SurvfuncRight(_t[_m & (_g == grp)], _e[_m & (_g == grp)].astype(int)).quantile(0.5)) for grp in dict.fromkeys(_g[_m].tolist())}",
+                    "with np.errstate(divide='ignore', invalid='ignore'), warnings.catch_warnings():",
+                    "    warnings.simplefilter('ignore')",
+                    f"    _chi2, _p = survdiff(_t[_m], _e[_m].astype(int), _g[_m], weight_type={sm_wt!r})",
+                    "_meds = {grp: _km_med(_t[_m & (_g == grp)], _e[_m & (_g == grp)].astype(int)) for grp in dict.fromkeys(_g[_m].tolist())}",
                     "bio_result = {'medians': _meds, 'log_rank_chi2': float(_chi2), 'log_rank_p': float(_p)}",
                 ]
             )
         else:
             lines.extend(
                 [
-                    "_km = SurvfuncRight(_t[_m], _e[_m].astype(int))",
-                    "bio_result = {'median_survival': float(_km.quantile(0.5))}",
+                    "bio_result = {'median_survival': _km_med(_t[_m], _e[_m].astype(int))}",
                 ]
             )
         return "\n".join(lines) + "\n"
@@ -863,14 +888,16 @@ def generate_bio_python_snippet(analysis_type: str, params: Mapping[str, Any]) -
         ties = _p_str(p, "ties", "efron")
         lines = [
             f"# Reproducible Cox Proportional Hazards Regression (ties={ties!r})",
-            "import numpy as np, pandas as pd",
+            "import warnings, numpy as np, pandas as pd",
             "from statsmodels.duration.hazard_regression import PHReg",
             f"_covs = {covs!r}",
             f"_sub = df_filtered[[{t_col!r}, {e_col!r}] + _covs].dropna().copy()",
             f"_t = pd.to_numeric(_sub[{t_col!r}], errors='coerce').to_numpy(dtype=float)",
             f"_e = pd.to_numeric(_sub[{e_col!r}], errors='coerce').to_numpy(dtype=int)",
             "_X = pd.get_dummies(_sub[_covs], drop_first=True, dtype=float)",
-            f"_res = PHReg(_t, _X.to_numpy(dtype=float), status=_e, ties={ties!r}).fit()",
+            "with np.errstate(divide='ignore', invalid='ignore', over='ignore'), warnings.catch_warnings():",
+            "    warnings.simplefilter('ignore')",
+            f"    _res = PHReg(_t, _X.to_numpy(dtype=float), status=_e, ties={ties!r}).fit()",
             "bio_result = {'terms': _X.columns.tolist(), 'params': _res.params.tolist(), 'hr': np.exp(_res.params).tolist(), 'pvalues': _res.pvalues.tolist()}",
         ]
         return "\n".join(lines) + "\n"
@@ -935,15 +962,16 @@ def generate_bio_python_snippet(analysis_type: str, params: Mapping[str, Any]) -
     if analysis_type == "kmeans":
         f_cols = _p_str_list(p, "feature_cols")
         k = _p_int(p, "k", 3)
+        n_init = _p_int(p, "n_init", 10)
         std = bool(p.get("standardize", True))
         seed = _p_int(p, "seed", RANDOM_SEED)
         lines = [
-            f"# Reproducible k-Means++ Clustering (k={k!r}, seed={seed!r})",
+            f"# Reproducible k-Means++ Clustering (k={k!r}, n_init={n_init!r}, seed={seed!r})",
             "import numpy as np, pandas as pd",
             f"_X = df_filtered[{f_cols!r}].apply(pd.to_numeric, errors='coerce').dropna().to_numpy(dtype=float)",
             ("if " + repr(std) + ": _sd = np.std(_X, axis=0); _X = (_X - np.mean(_X, axis=0)) / np.where(_sd > 1e-12, _sd, 1.0)"),
             f"_rng = np.random.default_rng({seed!r}); _k = {k!r}; _n = len(_X); _best_iner = np.inf; _best_lbl = None",
-            "for _ in range(10):",
+            f"for _ in range({n_init!r}):",
             "    _c = np.empty((_k, _X.shape[1])); _c[0] = _X[int(_rng.integers(0, _n))]; _md = np.sum((_X - _c[0])**2, axis=1)",
             "    for _j in range(1, _k): _tot = float(np.sum(_md)); _c[_j] = _X[int(_rng.choice(_n, p=_md/_tot) if _tot > 0 else _rng.integers(0, _n))]; _md = np.minimum(_md, np.sum((_X - _c[_j])**2, axis=1))",
             "    for _it in range(300):",
@@ -965,9 +993,15 @@ def generate_bio_python_snippet(analysis_type: str, params: Mapping[str, Any]) -
         n_iter = _p_int(p, "n_iter", 500)
         lr = _p_float(p, "learning_rate", 200.0)
         std = bool(p.get("standardize", True))
+        init_mode = _p_str(p, "init", "pca")
         seed = _p_int(p, "seed", RANDOM_SEED)
+        init_line = (
+            f"_rng = np.random.default_rng({seed!r}); _Y = _rng.normal(0.0, 1e-4, size=(_n, 2))"
+            if init_mode == "random"
+            else f"_rng = np.random.default_rng({seed!r}); _Y = _X.copy() if _X.shape[1] == 2 else (lambda _u, _s, _: _u[:, :2] * _s[:2])(*np.linalg.svd(_X - np.mean(_X, axis=0), full_matrices=False)); _sc0 = float(np.std(_Y[:, 0])); _Y = ((_Y / _sc0 * 1e-4) if _sc0 > 1e-12 else _rng.normal(0.0, 1e-4, size=(_n, 2))) + _rng.normal(0.0, 1e-6, size=(_n, 2))"
+        )
         lines = [
-            f"# Reproducible Exact Vectorized t-SNE (perplexity={perp!r}, n_iter={n_iter!r}, seed={seed!r})",
+            f"# Reproducible Exact Vectorized t-SNE (perplexity={perp!r}, n_iter={n_iter!r}, init={init_mode!r}, seed={seed!r})",
             "import math, numpy as np, pandas as pd",
             f"_arrs = [pd.to_numeric(df_filtered[c], errors='coerce').to_numpy(dtype=np.float64, copy=True) for c in {f_cols!r}]",
             "_mat = np.column_stack(_arrs); _X = _mat[np.all(np.isfinite(_mat), axis=1)].astype(np.float64, copy=True)",
@@ -988,7 +1022,7 @@ def generate_bio_python_snippet(analysis_type: str, params: Mapping[str, Any]) -
             "        else: _bhi = _b; _b = _b * 0.5 if math.isinf(_blo) else 0.5 * (_b + _blo)",
             "    _Pc[_i] = np.insert(_pi, _i, 0.0)",
             "_P = (_Pc + _Pc.T) / (2.0 * _n); np.fill_diagonal(_P, 0.0); _P /= float(np.sum(_P)); _Ps = np.maximum(_P, 1e-12)",
-            f"_rng = np.random.default_rng({seed!r}); _u, _s, _ = np.linalg.svd(_X - np.mean(_X, axis=0), full_matrices=False); _Y = _u[:, :2] * _s[:2]; _sc0 = float(np.std(_Y[:, 0])); _Y = (_Y / _sc0 * 1e-4) + _rng.normal(0.0, 1e-6, size=(_n, 2))",
+            init_line,
             f"_iY = np.zeros((_n, 2), dtype=np.float64); _g = np.ones((_n, 2), dtype=np.float64); _ex = min(100, {n_iter!r} // 4)",
             f"for _it in range(1, {n_iter!r} + 1):",
             "    _sy = np.sum(_Y * _Y, axis=1); _num = 1.0 / (1.0 + np.maximum(_sy[:, None] + _sy[None, :] - 2.0 * (_Y @ _Y.T), 0.0)); np.fill_diagonal(_num, 0.0); _Q = _num / float(np.sum(_num))",
@@ -1000,19 +1034,25 @@ def generate_bio_python_snippet(analysis_type: str, params: Mapping[str, Any]) -
 
     if analysis_type == "gsea_ora":
         gene_list = _p_str_list(p, "gene_list")
+        gene_col = _p_opt_str(p, "gene_col")
         gmt_text = _p_str(p, "gmt_text")
         bg_raw = p.get("background_genes")
         bg = _p_str_list(p, "background_genes") if bg_raw is not None else None
         min_s = _p_int(p, "min_set_size", 5)
         max_s = _p_int(p, "max_set_size", 500)
+        query_line = (
+            f"_query = set(df_filtered[{gene_col!r}].dropna().astype(str).str.strip().str.upper())"
+            if (not gene_list and gene_col)
+            else f"_query = set(g.strip().upper() for g in {gene_list!r} if g.strip())"
+        )
         lines = [
             "# Reproducible Hypergeometric / Fisher ORA from .gmt",
             "from scipy import stats",
-            f"_query = set(g.upper() for g in {gene_list!r})",
+            query_line,
             f"_gmt_lines = {gmt_text!r}.splitlines()",
             "_sets = {parts[0].strip(): list(dict.fromkeys(x.strip().upper() for x in parts[2:] if x.strip())) for line in _gmt_lines if len(parts := line.split('\\t')) >= 3}",
             (
-                f"_bg = set(g.upper() for g in {bg!r}) | _query"
+                f"_bg = set(g.strip().upper() for g in {bg!r} if g.strip()) | _query"
                 if bg
                 else "_bg = set(_query).union(*_sets.values())"
             ),
@@ -1035,9 +1075,10 @@ def generate_bio_python_snippet(analysis_type: str, params: Mapping[str, Any]) -
             "# Reproducible Preranked GSEA Running Enrichment Score (Subramanian 2005)",
             "import numpy as np, pandas as pd",
             f"_rdf = pd.DataFrame({{'g': df_filtered[{g_col!r}].astype(str).str.strip().str.upper(), 's': pd.to_numeric(df_filtered[{s_col!r}], errors='coerce')}}).dropna()",
+            "_rdf = _rdf[_rdf['g'] != ''].assign(_abs=lambda d: d['s'].abs()).sort_values(['_abs', 'g'], ascending=[False, True], kind='mergesort').drop_duplicates(subset=['g'], keep='first').drop(columns=['_abs'])",
             "_rdf = _rdf.sort_values(['s', 'g'], ascending=[False, True], kind='mergesort').reset_index(drop=True)",
             "_g2r = {g: i for i, g in enumerate(_rdf['g'].tolist())}; _N = len(_rdf)",
-            f"_w = np.power(np.abs(_rdf['s'].to_numpy(dtype=float)), {wp!r})",
+            f"_w = np.power(np.abs(_rdf['s'].to_numpy(dtype=float)), {wp!r}) if {wp!r} > 0 else np.ones(_N, dtype=float)",
             f"_sets = {{parts[0].strip(): list(dict.fromkeys(x.strip().upper() for x in parts[2:] if x.strip())) for line in {gmt_text!r}.splitlines() if len(parts := line.split('\\t')) >= 3}}",
             "_out = []",
             "for _nm, _gs in _sets.items():",
@@ -1056,12 +1097,16 @@ def generate_bio_python_snippet(analysis_type: str, params: Mapping[str, Any]) -
         a_col = _p_str(p, "conc_a_col")
         b_col = _p_str(p, "conc_b_col")
         r_col = _p_str(p, "response_col")
+        r_type = _p_str(p, "response_type", "inhibition")
+        r_scale = _p_str(p, "response_scale", "percent")
+        scale_div = " / 100.0" if r_scale == "percent" else ""
+        conv_line = "_E = 1.0 - _piv.to_numpy(dtype=float)" if r_type == "viability" else "_E = _piv.to_numpy(dtype=float)"
         lines = [
-            "# Reproducible Drug Synergy Matrix (HSA & Bliss)",
+            f"# Reproducible Drug Synergy Matrix (HSA & Bliss; type={r_type!r}, scale={r_scale!r})",
             "import numpy as np, pandas as pd",
             f"_g = df_filtered[[{a_col!r}, {b_col!r}, {r_col!r}]].apply(pd.to_numeric, errors='coerce').dropna()",
-            f"_piv = _g.groupby([{a_col!r}, {b_col!r}], as_index=False)[{r_col!r}].mean().pivot(index={a_col!r}, columns={b_col!r}, values={r_col!r}) / 100.0",
-            "_E = _piv.to_numpy(dtype=float); _ea, _eb = _E[:, 0:1], _E[0:1, :]",
+            f"_piv = _g.groupby([{a_col!r}, {b_col!r}], as_index=False)[{r_col!r}].mean().pivot(index={a_col!r}, columns={b_col!r}, values={r_col!r}){scale_div}",
+            f"{conv_line}; _ea, _eb = _E[:, 0:1], _E[0:1, :]",
             "_hsa = (_E[1:, 1:] - np.maximum(_ea[1:, :], _eb[:, 1:])) * 100.0",
             "_bliss = (_E[1:, 1:] - (_ea[1:, :] + _eb[:, 1:] - _ea[1:, :] * _eb[:, 1:])) * 100.0",
             "bio_result = {'hsa_mean': float(np.nanmean(_hsa)), 'bliss_mean': float(np.nanmean(_bliss))}",
@@ -1123,12 +1168,18 @@ def generate_bio_python_snippet(analysis_type: str, params: Mapping[str, Any]) -
     if analysis_type == "bland_altman":
         ma = _p_str(p, "method_a_col")
         mb = _p_str(p, "method_b_col")
+        dmode = _p_str(p, "difference_mode", "absolute")
+        diff_expr = (
+            "100.0 * (_a[_m] - _b[_m]) / (0.5 * (_a[_m] + _b[_m]))"
+            if dmode == "percent"
+            else "_a[_m] - _b[_m]"
+        )
         lines = [
-            "# Reproducible Bland-Altman Method Agreement",
+            f"# Reproducible Bland-Altman Method Agreement (mode={dmode!r})",
             "import numpy as np, pandas as pd",
             f"_a = pd.to_numeric(df_filtered[{ma!r}], errors='coerce').to_numpy(dtype=float)",
             f"_b = pd.to_numeric(df_filtered[{mb!r}], errors='coerce').to_numpy(dtype=float)",
-            "_m = np.isfinite(_a) & np.isfinite(_b); _d = _a[_m] - _b[_m]",
+            f"_m = np.isfinite(_a) & np.isfinite(_b); _d = {diff_expr}",
             "_bias = float(np.mean(_d)); _sd = float(np.std(_d, ddof=1))",
             "bio_result = {'bias': _bias, 'sd_diff': _sd, 'loa_low': _bias - 1.96 * _sd, 'loa_high': _bias + 1.96 * _sd}",
         ]
@@ -1187,6 +1238,10 @@ def generate_bio_python_snippet(analysis_type: str, params: Mapping[str, Any]) -
         tt = _p_str(p, "test_type", "two_sample_t")
         solve_for = _p_str(p, "solve_for", "sample_size")
         eff_opt = _p_opt_float(p, "effect_size")
+        p1_opt = _p_opt_float(p, "p1")
+        p2_opt = _p_opt_float(p, "p2")
+        if tt == "two_proportion" and eff_opt is None and p1_opt is not None and p2_opt is not None and 0.0 < p1_opt < 1.0 and 0.0 < p2_opt < 1.0:
+            eff_opt = abs(2.0 * math.asin(math.sqrt(p1_opt)) - 2.0 * math.asin(math.sqrt(p2_opt)))
         alpha = _p_float(p, "alpha", 0.05)
         pwr_opt = _p_opt_float(p, "power")
         n_opt = _p_opt_int(p, "n_per_group")
@@ -1197,9 +1252,28 @@ def generate_bio_python_snippet(analysis_type: str, params: Mapping[str, Any]) -
         lines = [
             f"# Reproducible A-Priori Power Analysis (test_type={tt!r}, solve_for={solve_for!r})",
             "import math",
+            "from scipy import stats",
             "from statsmodels.stats.power import TTestIndPower, TTestPower, FTestAnovaPower, NormalIndPower",
         ]
-        if solve_for == "power":
+        if tt == "correlation":
+            a_tail = alpha / 2.0 if alt == "two-sided" else alpha
+            lines.append(f"_za = float(stats.norm.ppf(1.0 - {a_tail!r}))")
+            if solve_for == "power":
+                eff = 0.5 if eff_opt is None else eff_opt
+                n_grp = 25 if n_opt is None else n_opt
+                lines.append(f"_val = float(stats.norm.cdf(math.atanh({eff!r}) * math.sqrt(max({n_grp!r} - 3, 1)) - _za))")
+                lines.append("bio_result = {'power': _val}")
+            elif solve_for == "effect_size":
+                pwr = 0.80 if pwr_opt is None else pwr_opt
+                n_grp = 25 if n_opt is None else n_opt
+                lines.append(f"_zb = float(stats.norm.ppf({pwr!r})); _val = math.tanh((_za + _zb) / math.sqrt(max({n_grp!r} - 3, 1)))")
+                lines.append("bio_result = {'effect_size': _val}")
+            else:
+                eff = 0.5 if eff_opt is None else eff_opt
+                pwr = 0.80 if pwr_opt is None else pwr_opt
+                lines.append(f"_zb = float(stats.norm.ppf({pwr!r})); _n = ((_za + _zb) / math.atanh({eff!r})) ** 2 + 3.0")
+                lines.append("bio_result = {'n_per_group': max(int(math.ceil(_n)), 4)}")
+        elif solve_for == "power":
             eff = 0.5 if eff_opt is None else eff_opt
             n_grp = 25 if n_opt is None else n_opt
             if tt == "paired_t":
@@ -1241,9 +1315,9 @@ def generate_bio_python_snippet(analysis_type: str, params: Mapping[str, Any]) -
         scols = _p_str_list(p, "set_cols")
         lines = [
             "# Reproducible UpSet Bitmask Intersection Counts",
-            "import numpy as np",
+            "import numpy as np, pandas as pd",
             f"_cols = {scols!r}",
-            "_B = np.column_stack([df_filtered[c].fillna(False).astype(bool).to_numpy() for c in _cols])",
+            "_B = np.column_stack([df_filtered[c].to_numpy(dtype=bool) if pd.api.types.is_bool_dtype(df_filtered[c]) else (pd.to_numeric(df_filtered[c], errors='coerce').fillna(0.0).to_numpy(dtype=float) != 0.0) for c in _cols])",
             "_masks = _B.astype(int) @ (1 << np.arange(len(_cols))); _nz = _masks[_masks > 0]",
             "bio_result = {'union_size': int(len(_nz))}",
         ]
@@ -1252,12 +1326,21 @@ def generate_bio_python_snippet(analysis_type: str, params: Mapping[str, Any]) -
     if analysis_type == "cytometry_gate":
         xc = _p_str(p, "x_col")
         yc = _p_str(p, "y_col")
+        tr = _p_str(p, "transform", "arcsinh")
         cof = _p_float(p, "cofactor", 5.0)
         lines = [
-            "# Reproducible Cytometry Arcsinh Transform & Gating",
+            f"# Reproducible Cytometry Transform & Gating (transform={tr!r})",
             "import numpy as np, pandas as pd",
-            f"_x = np.arcsinh(pd.to_numeric(df_filtered[{xc!r}], errors='coerce').to_numpy(dtype=float) / {cof!r})",
-            f"_y = np.arcsinh(pd.to_numeric(df_filtered[{yc!r}], errors='coerce').to_numpy(dtype=float) / {cof!r})",
+            (
+                f"_x = np.arcsinh(pd.to_numeric(df_filtered[{xc!r}], errors='coerce').to_numpy(dtype=float) / {cof!r})"
+                if tr == "arcsinh"
+                else f"_x = pd.to_numeric(df_filtered[{xc!r}], errors='coerce').to_numpy(dtype=float)"
+            ),
+            (
+                f"_y = np.arcsinh(pd.to_numeric(df_filtered[{yc!r}], errors='coerce').to_numpy(dtype=float) / {cof!r})"
+                if tr == "arcsinh"
+                else f"_y = pd.to_numeric(df_filtered[{yc!r}], errors='coerce').to_numpy(dtype=float)"
+            ),
             "bio_result = {'x_median': float(np.nanmedian(_x)), 'y_median': float(np.nanmedian(_y))}",
         ]
         return "\n".join(lines) + "\n"
