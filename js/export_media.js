@@ -379,6 +379,15 @@ export function getCanvasExportDimensions(canvasEl) {
  * @param {number} height
  * @returns {Promise<string>}
  */
+function cleanStaticExportSvgDataUrl(svgDataUrl) {
+  if (typeof svgDataUrl !== "string") {
+    return svgDataUrl;
+  }
+  const rawSvg = svgDataUrlToText(svgDataUrl);
+  const cleaned = rawSvg.replace(/\bclass="([^"]*?)\s+plotly-customdata\b([^"]*)"/g, 'class="$1$2"');
+  return cleaned === rawSvg ? svgDataUrl : svgTextToDataUrl(cleaned);
+}
+
 export async function exportTracesToSvgDataUrl(canvasEl, payload, width, height) {
   if (!window.Plotly) {
     throw new Error("Plotly library is unavailable.");
@@ -396,16 +405,22 @@ export async function exportTracesToSvgDataUrl(canvasEl, payload, width, height)
   );
 
   if (canUseLiveCanvas) {
-    return window.Plotly.toImage(canvasEl, {
+    const url = await window.Plotly.toImage(canvasEl, {
       format: "svg",
       width: W,
       height: H,
     });
+    return cleanStaticExportSvgDataUrl(url);
   }
 
   for (const trace of clonedTraces) {
-    if (trace && trace.type === "scattergl") {
-      trace.type = "scatter";
+    if (trace) {
+      if (trace.type === "scattergl") {
+        trace.type = "scatter";
+      }
+      if ("customdata" in trace) {
+        delete trace.customdata;
+      }
     }
   }
 
@@ -428,11 +443,12 @@ export async function exportTracesToSvgDataUrl(canvasEl, payload, width, height)
     await window.Plotly.newPlot(offscreen, clonedTraces, exportLayout, {
       staticPlot: true,
     });
-    return await window.Plotly.toImage(offscreen, {
+    const url = await window.Plotly.toImage(offscreen, {
       format: "svg",
       width: W,
       height: H,
     });
+    return cleanStaticExportSvgDataUrl(url);
   } finally {
     try {
       window.Plotly.purge(offscreen);

@@ -37,6 +37,83 @@ import {
   syncSortCompat,
   toApiFilterRule,
 } from "./state.js";
+import { isReplayingHistory, pushHistoryEntry } from "./history.js";
+
+function cloneFilterSnapshot() {
+  const cloneGroup = (g) => ({
+    id: g.id,
+    logic: g.logic,
+    enabled: g.enabled !== false,
+    rules: (g.rules || []).map((r) => ({ ...r })),
+    groups: (g.groups || []).map(cloneGroup),
+  });
+  return {
+    logic: state.logic,
+    globalSearch: state.globalSearch || "",
+    lassoRowIndices: Array.isArray(state.lassoRowIndices) ? state.lassoRowIndices.slice() : null,
+    filterGroup: cloneGroup(state.filterGroup),
+  };
+}
+
+function restoreFilterSnapshot(snap) {
+  if (!snap || !snap.filterGroup) {
+    return;
+  }
+  const cloneGroup = (g) => ({
+    id: g.id,
+    logic: g.logic,
+    enabled: g.enabled !== false,
+    rules: (g.rules || []).map((r) => ({ ...r })),
+    groups: (g.groups || []).map(cloneGroup),
+  });
+  state.filterGroup = cloneGroup(snap.filterGroup);
+  state.logic = snap.logic === "OR" ? "OR" : "AND";
+  state.globalSearch = snap.globalSearch || "";
+  state.lassoRowIndices = Array.isArray(snap.lassoRowIndices) ? snap.lassoRowIndices.slice() : null;
+  if (state.lassoRowIndices === null) {
+    emit("lasso-filter-cleared", null);
+  }
+  const searchInput = byId("table-global-search");
+  if (searchInput) {
+    searchInput.value = state.globalSearch;
+  }
+  syncFlatFiltersFromGroup();
+  updateLogicButtons();
+  renderFilterList();
+  renderQuickFacets();
+  flushFilterRefreshNow();
+}
+
+function recordFilterHistory(label, beforeSnap) {
+  if (isReplayingHistory() || !beforeSnap) {
+    return;
+  }
+  const afterSnap = cloneFilterSnapshot();
+  if (JSON.stringify(beforeSnap) === JSON.stringify(afterSnap)) {
+    return;
+  }
+  pushHistoryEntry({
+    domain: "filter",
+    label,
+    undo: () => restoreFilterSnapshot(beforeSnap),
+    redo: () => restoreFilterSnapshot(afterSnap),
+  });
+}
+
+function updateRailFilterBadge() {
+  const badge = byId("rail-filter-badge");
+  if (!badge) {
+    return;
+  }
+  const count = countGroupRules(state.filterGroup);
+  if (!state.datasetId || count <= 0) {
+    badge.hidden = true;
+    badge.textContent = "";
+  } else {
+    badge.textContent = String(count);
+    badge.hidden = false;
+  }
+}
 
 let filterDebounceTimer = null;
 
@@ -112,10 +189,12 @@ export function setFilterLogic(nextLogic) {
   if (state.logic === nextLogic && state.filterGroup.logic === nextLogic) {
     return;
   }
+  const before = cloneFilterSnapshot();
   state.logic = nextLogic;
   state.filterGroup.logic = nextLogic;
   syncFlatFiltersFromGroup();
   updateLogicButtons();
+  recordFilterHistory(`Filter logic -> ${nextLogic}`, before);
   flushFilterRefreshNow();
 }
 
@@ -153,11 +232,13 @@ export function addFilterRule(targetGroup = null, initialRule = null) {
   if (!state.datasetId || state.columns.length === 0) {
     return null;
   }
+  const before = cloneFilterSnapshot();
   const group = targetGroup || state.filterGroup;
   const newRule = createNewRule(initialRule || {});
   group.rules.push(newRule);
   syncFlatFiltersFromGroup();
   renderFilterList(newRule.id);
+  recordFilterHistory(`Add filter (${newRule.column})`, before);
   scheduleAutosave();
   if (isRuleComplete(newRule)) {
     flushFilterRefreshNow();
@@ -173,6 +254,7 @@ export function addFilterGroup(parentGroup = null, depth = 1) {
     showError(`Maximum filter group nesting depth (${MAX_FILTER_GROUP_DEPTH}) reached.`);
     return null;
   }
+  const before = cloneFilterSnapshot();
   const parent = parentGroup || state.filterGroup;
   const oppositeLogic = parent.logic === "AND" ? "OR" : "AND";
   const sub = createEmptyFilterGroup(oppositeLogic);
@@ -181,6 +263,7 @@ export function addFilterGroup(parentGroup = null, depth = 1) {
   parent.groups.push(sub);
   syncFlatFiltersFromGroup();
   renderFilterList(starterRule.id);
+  recordFilterHistory(`Add ${oppositeLogic} filter group`, before);
   scheduleAutosave();
   return sub;
 }
@@ -189,9 +272,12 @@ export function resetAllFilters() {
   if (!state.datasetId) {
     return;
   }
+  const before = cloneFilterSnapshot();
   state.filterGroup = createEmptyFilterGroup("AND");
   syncFlatFiltersFromGroup();
   state.globalSearch = "";
+  state.lassoRowIndices = null;
+  emit("lasso-filter-cleared", null);
   const searchInput = byId("table-global-search");
   if (searchInput) {
     searchInput.value = "";
@@ -200,6 +286,7 @@ export function resetAllFilters() {
   renderFilterList();
   renderQuickFacets();
   clearError();
+  recordFilterHistory("Reset all filters", before);
   flushFilterRefreshNow();
 }
 
@@ -659,6 +746,16 @@ function renderRuleValueInputs(valuesRow, rule, cardEl, badgeEl) {
     scheduleDebouncedFilterRefresh();
   };
 
+  let input1Before = null;
+  input1.addEventListener("focus", () => {
+    input1Before = cloneFilterSnapshot();
+  });
+  input1.addEventListener("change", () => {
+    if (input1Before) {
+      recordFilterHistory(`Filter value (${rule.column})`, input1Before);
+      input1Before = null;
+    }
+  });
   input1.addEventListener("input", onInput1Change);
 
   if (colType !== "numeric" && AUTOCOMPLETE_OPS.has(op)) {
@@ -771,14 +868,19 @@ function buildRuleCardElement(rule, ownerGroup, focusTracker) {
   updateCardCompletenessUI(card, incompleteBadge, rule);
 
   enableToggle.addEventListener("change", () => {
+    const before = cloneFilterSnapshot();
     rule.enabled = enableToggle.checked;
     enableToggle.title = rule.enabled ? "Disable rule" : "Enable rule";
     updateCardCompletenessUI(card, incompleteBadge, rule);
-    renderQuickFacets();
+    if (Array.isArray(state.facets) && state.facets.some((f) => f.column === rule.column)) {
+      renderQuickFacets();
+    }
+    recordFilterHistory(`${rule.enabled ? "Enable" : "Disable"} filter (${rule.column})`, before);
     flushFilterRefreshNow();
   });
 
   colSelect.addEventListener("change", () => {
+    const before = cloneFilterSnapshot();
     const nextCol = colSelect.value;
     const nextType = state.columnTypes[nextCol] || "text";
     rule.column = nextCol;
@@ -792,10 +894,12 @@ function buildRuleCardElement(rule, ownerGroup, focusTracker) {
     renderRuleValueInputs(valuesRow, rule, card, incompleteBadge);
     updateCardCompletenessUI(card, incompleteBadge, rule);
     renderQuickFacets();
+    recordFilterHistory(`Filter column -> ${nextCol}`, before);
     flushFilterRefreshNow();
   });
 
   opSelect.addEventListener("change", () => {
+    const before = cloneFilterSnapshot();
     rule.operator = opSelect.value;
     if (rule.operator !== "between") {
       rule.value2 = "";
@@ -803,14 +907,17 @@ function buildRuleCardElement(rule, ownerGroup, focusTracker) {
     renderRuleValueInputs(valuesRow, rule, card, incompleteBadge);
     updateCardCompletenessUI(card, incompleteBadge, rule);
     renderQuickFacets();
+    recordFilterHistory(`Filter operator -> ${rule.operator}`, before);
     flushFilterRefreshNow();
   });
 
   removeBtn.addEventListener("click", () => {
+    const before = cloneFilterSnapshot();
     ownerGroup.rules = ownerGroup.rules.filter((r) => r.id !== rule.id);
     syncFlatFiltersFromGroup();
     renderFilterList();
     renderQuickFacets();
+    recordFilterHistory(`Remove filter (${rule.column})`, before);
     flushFilterRefreshNow();
   });
 
@@ -946,6 +1053,7 @@ export function renderFilterList(focusRuleId = null) {
   }
   clearChildren(filterList);
   syncFlatFiltersFromGroup();
+  updateRailFilterBadge();
 
   if (!state.datasetId) {
     filterList.appendChild(
@@ -1013,6 +1121,7 @@ function toggleFacetValue(colName, rawValue, checked) {
   if (!root || !state.datasetId) {
     return;
   }
+  const before = cloneFilterSnapshot();
 
   // Prefer existing facet rule, else any enabled equals/in_list rule on this column at root
   let targetRule =
@@ -1079,6 +1188,7 @@ function toggleFacetValue(colName, rawValue, checked) {
   syncFlatFiltersFromGroup();
   renderFilterList();
   renderQuickFacets();
+  recordFilterHistory(`Facet ${checked ? "select" : "clear"} ${colName}=${valStr}`, before);
   flushFilterRefreshNow();
 }
 
@@ -1730,8 +1840,12 @@ export function bindFilterEvents() {
     facetOpenState.clear();
     updateLogicButtons();
     renderFilterList();
-    fetchQuickFacets();
+    renderQuickFacets();
   });
 
-  on("brush-filter", applyBrushFilter);
+  on("brush-filter", (payload) => {
+    const before = cloneFilterSnapshot();
+    applyBrushFilter(payload);
+    recordFilterHistory("Chart brush filter", before);
+  });
 }

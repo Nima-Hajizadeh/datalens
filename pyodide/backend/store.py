@@ -63,6 +63,9 @@ class StoredDataset:
     derived_from: Optional[dict[str, Any]] = None
     pinned: bool = False
     temp_path: Optional[Path] = None
+    instrument_meta: dict[str, str] = field(default_factory=dict)
+    skip_rows: int = 0
+    header_anchor: Optional[str] = None
     _filtered_cache: OrderedDict[str, Any] = field(default_factory=OrderedDict, repr=False)
 
     def __post_init__(self) -> None:
@@ -181,6 +184,9 @@ class DatasetStore:
             derived_from=dict(derived_from) if derived_from is not None else None,
             pinned=bool(pinned),
             temp_path=Path(temp_path) if temp_path is not None else None,
+            instrument_meta=dict(getattr(ingest_result, "instrument_meta", None) or {}),
+            skip_rows=int(getattr(ingest_result, "skip_rows", 0) or 0),
+            header_anchor=getattr(ingest_result, "header_anchor", None),
         )
 
         evicted: list[StoredDataset] = []

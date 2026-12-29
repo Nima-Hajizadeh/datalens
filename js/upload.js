@@ -27,6 +27,7 @@ import {
   state,
 } from "./state.js";
 import { updateFilenameBadge, updateRowBadge } from "./table.js";
+import { renderSmartHeaderSkipControls } from "./workflow_panels.js";
 
 export const ACCEPTED_EXTENSIONS = Object.freeze([
   ".csv",
@@ -51,6 +52,9 @@ let pendingPreviewFile = null;
 let pendingPreviewOverrides = {};
 let pendingPreviewSheet = null;
 let pendingPreviewDelimiter = "auto";
+let pendingPreviewSkipRows = 0;
+let pendingPreviewHeaderAnchor = "";
+let pendingPreviewAutoDetect = true;
 let forcePreviewNextFile = false;
 let uploadEventsBound = false;
 
@@ -66,6 +70,12 @@ export function cacheDatasetMeta(data) {
         data.type_overrides && typeof data.type_overrides === "object"
           ? { ...data.type_overrides }
           : {},
+      instrument_meta:
+        data.instrument_meta && typeof data.instrument_meta === "object"
+          ? { ...data.instrument_meta }
+          : {},
+      skip_rows: typeof data.skip_rows === "number" ? data.skip_rows : 0,
+      header_anchor: data.header_anchor ?? null,
     });
   }
 }
@@ -222,6 +232,15 @@ export async function uploadFileDirect(file, opts = {}) {
   if (opts.typeOverrides && Object.keys(opts.typeOverrides).length > 0) {
     formData.append("type_overrides", JSON.stringify(opts.typeOverrides));
   }
+  if (typeof opts.skipRows === "number" && opts.skipRows > 0) {
+    formData.append("skip_rows", String(opts.skipRows));
+  }
+  if (typeof opts.headerAnchor === "string" && opts.headerAnchor.trim()) {
+    formData.append("header_anchor", opts.headerAnchor.trim());
+  }
+  if (opts.autoDetectHeader === false) {
+    formData.append("auto_detect_header", "false");
+  }
 
   try {
     const res = await uploadWithProgress("/api/upload", formData, null, "upload");
@@ -282,6 +301,15 @@ async function fetchImportPreview(file, opts = {}) {
   }
   if (opts.typeOverrides && Object.keys(opts.typeOverrides).length > 0) {
     formData.append("type_overrides", JSON.stringify(opts.typeOverrides));
+  }
+  if (typeof opts.skipRows === "number" && opts.skipRows > 0) {
+    formData.append("skip_rows", String(opts.skipRows));
+  }
+  if (typeof opts.headerAnchor === "string" && opts.headerAnchor.trim()) {
+    formData.append("header_anchor", opts.headerAnchor.trim());
+  }
+  if (opts.autoDetectHeader === false) {
+    formData.append("auto_detect_header", "false");
   }
 
   const res = await uploadWithProgress("/api/upload/preview", formData, null, "upload");
@@ -388,6 +416,19 @@ function renderImportPreviewModalBody(preview) {
 
   body.appendChild(metaBar);
 
+  // Smart Instrument Header Skipper & Preamble Metadata (V3-35 / R-WF-02)
+  const skipHost = el("div", { className: "preview-skip-host" });
+  renderSmartHeaderSkipControls(skipHost, pendingPreviewFile, preview, (updatedPreview, skipOpts) => {
+    if (skipOpts) {
+      pendingPreviewSkipRows = Number(skipOpts.skip_rows) || 0;
+      pendingPreviewHeaderAnchor = String(skipOpts.header_anchor || "");
+      pendingPreviewAutoDetect = skipOpts.auto_detect_header !== false;
+    }
+    pendingPreviewOverrides = {};
+    renderImportPreviewModalBody(updatedPreview);
+  });
+  body.appendChild(skipHost);
+
   if (Array.isArray(preview.warnings) && preview.warnings.length > 0) {
     const warnBox = el("div", { className: "preview-warnings" });
     for (const msg of preview.warnings) {
@@ -459,11 +500,17 @@ function renderImportPreviewModalBody(preview) {
       const sheetToLoad = pendingPreviewSheet || preview.selected_sheet || null;
       const overridesToLoad = { ...pendingPreviewOverrides };
       const delimToLoad = pendingPreviewDelimiter;
+      const skipToLoad = pendingPreviewSkipRows || Number(preview.skip_rows || 0) || 0;
+      const anchorToLoad = pendingPreviewHeaderAnchor || preview.header_anchor || "";
+      const autoDetectToLoad = pendingPreviewAutoDetect;
       closeModal(modal);
       await uploadFileDirect(fileToLoad, {
         delimiter: delimToLoad,
         sheetName: sheetToLoad,
         typeOverrides: overridesToLoad,
+        skipRows: skipToLoad,
+        headerAnchor: anchorToLoad,
+        autoDetectHeader: autoDetectToLoad,
       });
     };
   }
@@ -479,6 +526,9 @@ export async function openImportPreview(file) {
   pendingPreviewOverrides = {};
   pendingPreviewSheet = null;
   pendingPreviewDelimiter = "auto";
+  pendingPreviewSkipRows = 0;
+  pendingPreviewHeaderAnchor = "";
+  pendingPreviewAutoDetect = true;
 
   try {
     const preview = await fetchImportPreview(file);

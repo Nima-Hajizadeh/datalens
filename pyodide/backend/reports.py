@@ -43,6 +43,14 @@ from backend.transforms import (
 )
 
 PROJECT_SCHEMA_VERSION: int = 2
+PROJECT_SCHEMA_VERSION_V3: int = 3
+SUPPORTED_PROJECT_SCHEMA_VERSIONS: frozenset[int] = frozenset({2, 3})
+_V3_UI_STATE_KEYS: frozenset[str] = frozenset(
+    {"dashboard", "split_view", "plate_layout", "bio_assays", "batch_recipes"}
+)
+_V3_STEP_OPS: frozenset[str] = frozenset(
+    {"unpivot", "unpivot_plate_grid", "extract_tokens", "tag_selection"}
+)
 NBFORMAT_MAJOR: int = 4
 NBFORMAT_MINOR: int = 5
 MAX_BUNDLE_DATASETS: int = 20
@@ -108,6 +116,7 @@ def build_jupyter_notebook(
     filter_state: FilterState,
     stats_spec: Optional[Mapping[str, Any]] = None,
     plot_spec: Optional[Mapping[str, Any]] = None,
+    bio_spec: Optional[Mapping[str, Any]] = None,
     store: Optional[DatasetStore] = None,
 ) -> dict[str, Any]:
     """Build a valid nbformat v4.5 Jupyter Notebook dict reproducing the active pipeline."""
@@ -116,6 +125,7 @@ def build_jupyter_notebook(
         filter_state,
         stats_spec=stats_spec,
         plot_spec=plot_spec,
+        bio_spec=bio_spec,
         store=store,
     )
 
@@ -585,8 +595,9 @@ def build_html_report(
     ] = None,
     figures: Optional[Sequence[Mapping[str, Any]]] = None,
     title: Optional[str] = None,
+    instrument_meta: Optional[Mapping[str, str]] = None,
 ) -> str:
-    """Build a 100% self-contained, zero-external-URL, XSS-safe HTML5 analysis report (B37)."""
+    """Build a 100% self-contained, zero-external-URL, XSS-safe HTML5 analysis report (B37 + V3-35)."""
     if filter_state is not None:
         validate_filter_state(stored.column_types, filter_state)
         df_filtered = apply_filter_state(stored.df, stored.column_types, filter_state)
@@ -608,6 +619,22 @@ def build_html_report(
         for col in stored.columns
     ]
     sheet_note = f" | Sheet: <code>{_esc(stored.sheet_name)}</code>" if stored.sheet_name else ""
+    eff_inst_meta = (
+        instrument_meta
+        if isinstance(instrument_meta, Mapping)
+        else getattr(stored, "instrument_meta", None)
+    )
+    inst_meta_html = ""
+    if isinstance(eff_inst_meta, Mapping) and eff_inst_meta:
+        meta_rows = "".join(
+            f"<tr><td><code>{_esc(k)}</code></td><td>{_esc(v)}</td></tr>"
+            for k, v in eff_inst_meta.items()
+        )
+        inst_meta_html = (
+            "<h3>Instrument Preamble Metadata</h3>"
+            "<table><thead><tr><th>Field</th><th>Value</th></tr></thead>"
+            f"<tbody>{meta_rows}</tbody></table>"
+        )
     summary_section = (
         "<section>"
         "<h2>1. Dataset Summary</h2>"
@@ -619,6 +646,7 @@ def build_html_report(
         f"<div class='kpi'><div class='kpi-label'>Active Steps</div><div class='kpi-val'>{stored.step_cursor} / {len(stored.steps)}</div></div>"
         "</div>"
         f"<p class='subtitle'>Encoding: <code>{_esc(stored.encoding)}</code>{sheet_note}</p>"
+        f"{inst_meta_html}"
         "<table><thead><tr><th>Column</th><th>Type</th><th>Unique</th><th>Missing</th><th>Missing %</th></tr></thead>"
         f"<tbody>{''.join(schema_rows)}</tbody></table>"
         "</section>"
@@ -837,8 +865,20 @@ def export_project_bundle(
     store: DatasetStore,
     active_dataset_id: Optional[str] = None,
     ui_state: Optional[Mapping[str, Any]] = None,
+    *,
+    schema_version: Optional[int] = None,
 ) -> dict[str, Any]:
-    """Serialize all active workspace datasets, immutable snapshots, step histories & UI state."""
+    """Serialize all active workspace datasets, immutable snapshots, step histories & UI state.
+
+    Automatically emits schema_version=3 when v3 features (dashboard, split_view, plate_layout,
+    bio_assays, v3 transform ops, or instrument_meta) are present, while preserving v2=2 for
+    pure v2 workspaces so all v2 bundle compatibility checks remain green.
+    """
+    if schema_version is not None and schema_version not in SUPPORTED_PROJECT_SCHEMA_VERSIONS:
+        raise ReportError(
+            f"Unsupported target schema_version {schema_version!r}. Expected 2 or 3."
+        )
+
     summaries = store.list_datasets()
     if len(summaries) > MAX_BUNDLE_DATASETS:
         raise ReportError(
@@ -847,6 +887,7 @@ def export_project_bundle(
 
     dataset_entries: list[dict[str, Any]] = []
     total_snapshot_bytes = 0
+    uses_v3_features = False
 
     for summary in summaries:
         stored = store.get(summary.dataset_id)
@@ -859,39 +900,65 @@ def export_project_bundle(
                 "Close unneeded datasets or save a lightweight Transform Recipe."
             )
 
-        dataset_entries.append(
-            {
-                "dataset_id": stored.dataset_id,
-                "filename": stored.filename,
-                "source_format": stored.source_format,
-                "encoding": stored.encoding,
-                "delimiter": stored.delimiter,
-                "sheet_name": stored.sheet_name,
-                "sheets": list(stored.sheets),
-                "type_overrides": dict(stored.type_overrides),
-                "steps": [_sanitize_json_strict(step.model_dump()) for step in stored.steps],
-                "step_cursor": int(stored.step_cursor),
-                "derived_from": _sanitize_json_strict(stored.derived_from)
-                if stored.derived_from is not None
-                else None,
-                "pinned": bool(stored.pinned),
-                "snapshot_format": snap_fmt,
-                "snapshot_b64": snap_b64,
-            }
-        )
+        inst_meta = getattr(stored, "instrument_meta", None)
+        if any(
+            (s.op in _V3_STEP_OPS)
+            or (s.op == "biotech_preset" and str(s.params.get("preset", "")) == "arcsinh")
+            for s in stored.steps
+        ) or (isinstance(inst_meta, Mapping) and bool(inst_meta)):
+            uses_v3_features = True
+
+        entry_dict: dict[str, Any] = {
+            "dataset_id": stored.dataset_id,
+            "filename": stored.filename,
+            "source_format": stored.source_format,
+            "encoding": stored.encoding,
+            "delimiter": stored.delimiter,
+            "sheet_name": stored.sheet_name,
+            "sheets": list(stored.sheets),
+            "type_overrides": dict(stored.type_overrides),
+            "steps": [_sanitize_json_strict(step.model_dump()) for step in stored.steps],
+            "step_cursor": int(stored.step_cursor),
+            "derived_from": _sanitize_json_strict(stored.derived_from)
+            if stored.derived_from is not None
+            else None,
+            "pinned": bool(stored.pinned),
+            "snapshot_format": snap_fmt,
+            "snapshot_b64": snap_b64,
+        }
+        if isinstance(inst_meta, Mapping) and inst_meta:
+            entry_dict["instrument_meta"] = _sanitize_json_strict(dict(inst_meta))
+        dataset_entries.append(entry_dict)
 
     resolved_active = active_dataset_id
     known_ids = {entry["dataset_id"] for entry in dataset_entries}
     if resolved_active not in known_ids:
         resolved_active = dataset_entries[0]["dataset_id"] if dataset_entries else None
 
+    ui_dict = _sanitize_json_strict(dict(ui_state or {}))
+    if any(k in ui_dict and ui_dict[k] is not None for k in _V3_UI_STATE_KEYS):
+        uses_v3_features = True
+        if isinstance(ui_dict.get("dashboard"), Mapping):
+            from backend.dashboard import DashboardError, validate_dashboard_spec
+
+            try:
+                ui_dict["dashboard"] = validate_dashboard_spec(ui_dict["dashboard"])
+            except DashboardError as exc:
+                raise ReportError(f"Invalid dashboard in project bundle: {exc}") from exc
+
+    resolved_version = (
+        schema_version
+        if schema_version is not None
+        else (PROJECT_SCHEMA_VERSION_V3 if uses_v3_features else PROJECT_SCHEMA_VERSION)
+    )
+
     bundle: dict[str, Any] = {
-        "schema_version": PROJECT_SCHEMA_VERSION,
+        "schema_version": resolved_version,
         "app": "DataLens",
         "exported_at": dt.datetime.now(dt.timezone.utc).isoformat(),
         "active_dataset_id": resolved_active,
         "datasets": dataset_entries,
-        "ui_state": _sanitize_json_strict(dict(ui_state or {})),
+        "ui_state": ui_dict,
     }
     json.dumps(bundle, allow_nan=False)
     return bundle
@@ -903,9 +970,9 @@ def import_project_bundle(
     *,
     replace_existing: bool = True,
 ) -> dict[str, Any]:
-    """Validate a .datalens.json bundle atomically and restore all datasets, steps & UI state.
+    """Validate a .datalens.json bundle (v2 or v3) atomically and restore all datasets, steps & UI state.
 
-    Performs complete schema, snapshot, and step-replay validation BEFORE mutating
+    Performs complete schema, snapshot, dashboard, and step-replay validation BEFORE mutating
     ``store`` so malformed or incompatible project files leave workspace state untouched.
     """
     if not isinstance(bundle, Mapping):
@@ -914,10 +981,10 @@ def import_project_bundle(
         )
 
     version = bundle.get("schema_version")
-    if version != PROJECT_SCHEMA_VERSION:
+    if isinstance(version, bool) or version not in SUPPORTED_PROJECT_SCHEMA_VERSIONS:
         raise ReportError(
             f"Unsupported project schema_version {version!r}. "
-            f"Expected schema_version {PROJECT_SCHEMA_VERSION} (.datalens.json v2)."
+            "Expected schema_version 2 or 3 (.datalens.json v2/v3)."
         )
 
     raw_datasets = bundle.get("datasets")
@@ -934,6 +1001,15 @@ def import_project_bundle(
         raw_ui_state = {}
     if not isinstance(raw_ui_state, Mapping):
         raise ReportError("Invalid project file: 'ui_state' must be a JSON object.")
+
+    # Pre-validate dashboard structure before touching store
+    if isinstance(raw_ui_state.get("dashboard"), Mapping):
+        from backend.dashboard import DashboardError, validate_dashboard_spec
+
+        try:
+            validate_dashboard_spec(raw_ui_state["dashboard"])
+        except DashboardError as exc:
+            raise ReportError(f"Invalid dashboard in project bundle: {exc}") from exc
 
     # Phase 1: Full dry-run validation & replay BEFORE touching store
     staged: list[dict[str, Any]] = []
@@ -1044,6 +1120,12 @@ def import_project_bundle(
             sheet_name = str(sheet_name)
         sheets = [str(s) for s in (entry.get("sheets") or [])] if isinstance(entry.get("sheets"), list) else []
         derived_from = dict(entry["derived_from"]) if isinstance(entry.get("derived_from"), Mapping) else None
+        raw_inst_meta = entry.get("instrument_meta")
+        inst_meta = (
+            {str(k): str(v) for k, v in raw_inst_meta.items()}
+            if isinstance(raw_inst_meta, Mapping)
+            else {}
+        )
 
         staged.append(
             {
@@ -1061,7 +1143,9 @@ def import_project_bundle(
                     sheet_name=sheet_name,
                     sheets=sheets,
                     type_overrides=applied_ov,
+                    instrument_meta=inst_meta,
                 ),
+                "instrument_meta": inst_meta,
                 "steps": parsed_steps,
                 "step_cursor": raw_cursor,
                 "derived_from": derived_from,
@@ -1084,6 +1168,8 @@ def import_project_bundle(
             steps=item["steps"],
             step_cursor=item["step_cursor"],
         )
+        if item.get("instrument_meta"):
+            setattr(stored, "instrument_meta", dict(item["instrument_meta"]))
         id_map[item["old_id"]] = stored.dataset_id
         _, _, _, _, _, step_warns = materialize_dataset(stored, store=store)
         all_warnings.extend(step_warns)
@@ -1112,9 +1198,17 @@ def import_project_bundle(
         restored_ui["active_dataset_id"] = id_map.get(
             restored_ui["active_dataset_id"], new_active
         )
+    if isinstance(restored_ui.get("dashboard"), Mapping):
+        from backend.dashboard import remap_dashboard_dataset_ids
+
+        restored_ui["dashboard"] = remap_dashboard_dataset_ids(
+            restored_ui["dashboard"],
+            id_map,
+            fallback_dataset_id=new_active,
+        )
 
     result = {
-        "schema_version": PROJECT_SCHEMA_VERSION,
+        "schema_version": int(version),
         "datasets": [s.to_summary().model_dump() for s in restored_stored],
         "active_dataset_id": new_active,
         "id_map": id_map,

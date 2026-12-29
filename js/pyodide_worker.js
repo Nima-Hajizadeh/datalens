@@ -2,9 +2,9 @@
  * DataLens Browser Mode — Dedicated Pyodide Web Worker.
  *
  * Loads a self-hosted Pyodide bundle from ../pyodide/ (zero external CDN requests),
- * installs bundled Python wheels, mounts backend/*.py and sample_data/research_sample.tsv
- * into Pyodide's in-memory filesystem, and dispatches every /api/* request through
- * the real Python module `backend.browser_api.dispatch`.
+ * installs bundled Python wheels, recursively mounts nested backend Python packages and
+ * sample_data/research_sample.tsv into Pyodide's in-memory filesystem, and dispatches
+ * every /api/* request through the real Python module `backend.browser_api.dispatch`.
  */
 
 import { loadPyodide } from "../pyodide/pyodide.mjs";
@@ -12,6 +12,19 @@ import { loadPyodide } from "../pyodide/pyodide.mjs";
 let pyodideReadyPromise = null;
 let pyodideInstance = null;
 let dispatchFn = null;
+let plotlyMountedInFs = false;
+
+async function ensurePlotlyMounted(pyodide) {
+  if (plotlyMountedInFs) {
+    return;
+  }
+  const plotlyUrl = new URL("../vendor/plotly-2.35.2.min.js", self.location.href).href;
+  const plotlyText = await fetchTextOrThrow(plotlyUrl);
+  const targetPath = "/datalens/frontend/vendor/plotly-2.35.2.min.js";
+  mkdirParents(pyodide, targetPath);
+  pyodide.FS.writeFile(targetPath, plotlyText, { encoding: "utf8" });
+  plotlyMountedInFs = true;
+}
 
 function postStatus(message, pct) {
   self.postMessage({ type: "status", message: message, pct: pct });
@@ -32,7 +45,7 @@ function mkdirParents(pyodide, filePath) {
 }
 
 async function fetchTextOrThrow(url) {
-  const res = await fetch(url, { cache: "no-store" });
+  const res = await fetch(url);
   if (!res.ok) {
     throw new Error(`Failed to fetch bundled asset ${url} (HTTP ${res.status})`);
   }
@@ -40,7 +53,7 @@ async function fetchTextOrThrow(url) {
 }
 
 async function fetchBytesOrThrow(url) {
-  const res = await fetch(url, { cache: "no-store" });
+  const res = await fetch(url);
   if (!res.ok) {
     throw new Error(`Failed to fetch bundled asset ${url} (HTTP ${res.status})`);
   }
@@ -80,23 +93,43 @@ async function initPyodide() {
 
   postStatus("Mounting DataLens Python engine...", 85);
   const files = Array.isArray(manifest.files) ? manifest.files : [];
-  for (const relPath of files) {
-    const assetUrl = new URL(relPath, pyodideBaseUrl).href;
-    const targetPath = "/datalens/" + relPath;
+  const normalizedEntries = files.map((rawPath) => {
+    const relPath = String(rawPath).replace(/\\/g, "/").replace(/^\/+/, "");
+    if (!relPath || relPath.split("/").includes("..")) {
+      throw new Error(`Unsafe manifest asset path: ${rawPath}`);
+    }
+    return {
+      relPath,
+      assetUrl: new URL(relPath, pyodideBaseUrl).href,
+      isText: relPath.endsWith(".py"),
+    };
+  });
+
+  const fetched = await Promise.all(
+    normalizedEntries.map(async (entry) => ({
+      ...entry,
+      data: entry.isText
+        ? await fetchTextOrThrow(entry.assetUrl)
+        : await fetchBytesOrThrow(entry.assetUrl),
+    }))
+  );
+
+  for (const item of fetched) {
+    const targetPath = "/datalens/" + item.relPath;
     mkdirParents(pyodide, targetPath);
-    if (relPath.endsWith(".py")) {
-      const content = await fetchTextOrThrow(assetUrl);
-      pyodide.FS.writeFile(targetPath, content, { encoding: "utf8" });
+    if (item.isText) {
+      pyodide.FS.writeFile(targetPath, item.data, { encoding: "utf8" });
     } else {
-      const bytes = await fetchBytesOrThrow(assetUrl);
-      pyodide.FS.writeFile(targetPath, bytes);
+      pyodide.FS.writeFile(targetPath, item.data);
     }
   }
 
   dispatchFn = pyodide.runPython(`
+import importlib
 import sys
 if "/datalens" not in sys.path:
     sys.path.insert(0, "/datalens")
+importlib.invalidate_caches()
 import backend.browser_api as _browser_api
 _browser_api._set_sample_data_path("/datalens/sample_data/research_sample.tsv")
 _browser_api.dispatch
@@ -142,9 +175,18 @@ self.addEventListener("message", async (evt) => {
 
     const method = msg.method || "GET";
     const path = msg.path || "/";
+    const cleanPath = String(path).split("?", 1)[0].replace(/\/+$/, "") || "/";
     const bodyText = typeof msg.bodyText === "string" ? msg.bodyText : null;
     const formFields = msg.formFields && typeof msg.formFields === "object" ? msg.formFields : null;
     const hasFile = msg.fileBytes instanceof ArrayBuffer;
+
+    // BUG-V3-11: Lazily mount local Plotly bundle only when exporting interactive HTML dashboards/reports
+    if (
+      String(method).toUpperCase() === "POST" &&
+      (cleanPath === "/api/export/dashboard-html" || cleanPath === "/api/export/report")
+    ) {
+      await ensurePlotlyMounted(pyodide);
+    }
 
     let pyBytes = null;
     let pyForm = null;

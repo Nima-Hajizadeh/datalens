@@ -10,6 +10,8 @@
 
 import { state, buildValidFilterState, on, emit } from "./state.js";
 import { fetchJson, fetchBlob, abortRequest } from "./api.js";
+import { bindPlotBrushing } from "./brushing.js";
+import { isReplayingHistory, pushHistoryEntry } from "./history.js";
 import {
   showError,
   clearError,
@@ -81,7 +83,7 @@ const FACETABLE_CHARTS = new Set([
   "qq",
 ]);
 const ERROR_BAR_CHARTS = new Set(["bar", "line", "strip", "box"]);
-const BRUSHABLE_CHARTS = new Set(["scatter", "volcano", "ma", "pca"]);
+const BRUSHABLE_CHARTS = new Set(["scatter", "volcano", "ma", "pca", "strip"]);
 
 const SCALE_OPTIONS = [
   { value: "linear", label: "Linear" },
@@ -154,6 +156,8 @@ export const vizState = {
     y: "",
     y_scale: "linear",
     color: "",
+    size: "",
+    shape: "",
     hover_label: "",
     regression: false,
   },
@@ -266,7 +270,24 @@ let vizParamDebounceTimer = null;
 let vizResizeFrame = null;
 let vizRenderSeq = 0;
 let initialized = false;
+let vizControlsDirty = false;
 const openMultiPopovers = new Set();
+
+function recordChartHistory(label, beforeCfg) {
+  if (isReplayingHistory() || !beforeCfg) {
+    return;
+  }
+  const afterCfg = getChartConfig();
+  if (JSON.stringify(beforeCfg) === JSON.stringify(afterCfg)) {
+    return;
+  }
+  pushHistoryEntry({
+    domain: "chart",
+    label,
+    undo: () => applyChartConfig(beforeCfg),
+    redo: () => applyChartConfig(afterCfg),
+  });
+}
 
 // Cached DOM references resolved at initCharts() time
 const dom = {
@@ -842,6 +863,8 @@ export function initVizDefaultsForDataset() {
       y: "p_value",
       y_scale: "neg_log10",
       color: allCols.includes("category") ? "category" : "",
+      size: "",
+      shape: "",
       hover_label: allCols.includes("id") ? "id" : "",
       regression: false,
     };
@@ -852,6 +875,8 @@ export function initVizDefaultsForDataset() {
       y: numericCols.length >= 2 ? numericCols[1] : numericCols[0],
       y_scale: "linear",
       color: "",
+      size: "",
+      shape: "",
       hover_label: "",
       regression: false,
     };
@@ -862,6 +887,8 @@ export function initVizDefaultsForDataset() {
       y: "",
       y_scale: "linear",
       color: "",
+      size: "",
+      shape: "",
       hover_label: "",
       regression: false,
     };
@@ -985,13 +1012,20 @@ export function initVizDefaultsForDataset() {
 // Reusable Safe Control Builders (Strictly textContent & createElement)
 // ---------------------------------------------------------------------------
 
+function isVisualizeVisible() {
+  return (
+    state.activeTab === "visualize" ||
+    Boolean(dom.panelVisualize && !dom.panelVisualize.hidden)
+  );
+}
+
 function triggerVizUpdateNow() {
   clearVizParamTimer();
   emit("chart-config-changed", getChartConfig());
   if (!state.datasetId) {
     return;
   }
-  if (state.activeTab === "visualize") {
+  if (isVisualizeVisible()) {
     requestPlot();
   } else {
     vizState.dirty = true;
@@ -1045,7 +1079,11 @@ function createSelectField(config) {
     }
   }
 
-  select.addEventListener("change", () => config.onChange(select.value));
+  select.addEventListener("change", () => {
+    const before = getChartConfig();
+    config.onChange(select.value);
+    recordChartHistory(`Chart ${config.label} -> ${select.value || "None"}`, before);
+  });
 
   field.appendChild(lbl);
   field.appendChild(select);
@@ -1559,66 +1597,11 @@ function renderVizParamControls() {
         },
       })
     );
-    container.appendChild(
-      createNumberField({
-        id: "viz-volcano-topn",
-        label: "Top Labels",
-        min: 0,
-        max: 50,
-        step: 1,
-        value: vizState.volcano.top_n_labels,
-        disabled: noNumeric,
-        onInput: (val, commit) => {
-          const next = clampInt(val, 0, 50, vizState.volcano.top_n_labels);
-          vizState.volcano.top_n_labels = next;
-          if (commit) {
-            triggerVizUpdateNow();
-          } else {
-            scheduleVizParamFetch();
-          }
-          return next;
-        },
-      })
-    );
-    container.appendChild(
-      createSelectField({
-        id: "viz-volcano-rankby",
-        label: "Rank By",
-        options: [
-          { value: "manhattan", label: "Manhattan (FC+p)" },
-          { value: "p_value", label: "Smallest p-value" },
-          { value: "fc", label: "Largest |log2FC|" },
-        ],
-        value: vizState.volcano.rank_by,
-        disabled: noNumeric,
-        onChange: (val) => {
-          vizState.volcano.rank_by = val;
-          triggerVizUpdateNow();
-        },
-      })
-    );
-    container.appendChild(
-      createTextField({
-        id: "viz-volcano-custom",
-        label: "Pin Genes",
-        value: vizState.volcano.custom_labels_text,
-        placeholder: "e.g. TP53, BRCA1",
-        disabled: noNumeric,
-        onInput: (val) => {
-          vizState.volcano.custom_labels_text = val;
-          scheduleVizParamFetch(350);
-        },
-        onCommit: (val) => {
-          vizState.volcano.custom_labels_text = val;
-          triggerVizUpdateNow();
-        },
-      })
-    );
   } else if (ct === "ma") {
     container.appendChild(
       createSelectField({
         id: "viz-ma-m",
-        label: "M (log2FC)",
+        label: "M",
         options: numOpts,
         value: vizState.ma.m_col,
         emptyLabel: "No numeric columns",
@@ -1631,7 +1614,7 @@ function renderVizParamControls() {
     container.appendChild(
       createSelectField({
         id: "viz-ma-a",
-        label: "A (Expression)",
+        label: "A",
         options: numOpts,
         value: vizState.ma.a_col,
         emptyLabel: "No numeric columns",
@@ -1644,7 +1627,7 @@ function renderVizParamControls() {
     container.appendChild(
       createCheckboxField({
         id: "viz-ma-log2p1",
-        label: "log2(A + 1)",
+        label: "log2(A+1)",
         checked: vizState.ma.a_log2p1,
         disabled: noNumeric,
         onChange: (checked) => {
@@ -1656,7 +1639,7 @@ function renderVizParamControls() {
     container.appendChild(
       createSelectField({
         id: "viz-ma-p",
-        label: "p / FDR Col",
+        label: "p/FDR",
         options: optNumOpts,
         value: vizState.ma.p_col,
         disabled: noNumeric,
@@ -1669,7 +1652,7 @@ function renderVizParamControls() {
     container.appendChild(
       createSelectField({
         id: "viz-ma-label",
-        label: "Gene / ID",
+        label: "Label",
         options: optAllOpts,
         value: vizState.ma.label_col,
         disabled: noNumeric,
@@ -1682,7 +1665,7 @@ function renderVizParamControls() {
     container.appendChild(
       createNumberField({
         id: "viz-ma-fc",
-        label: "\u00b1log2FC",
+        label: "\u00b1FC",
         min: 0,
         step: 0.1,
         value: vizState.ma.fc_threshold,
@@ -1696,23 +1679,6 @@ function renderVizParamControls() {
             scheduleVizParamFetch();
           }
           return next;
-        },
-      })
-    );
-    container.appendChild(
-      createTextField({
-        id: "viz-ma-custom",
-        label: "Pin Genes",
-        value: vizState.ma.custom_labels_text,
-        placeholder: "e.g. TP53, MYC",
-        disabled: noNumeric,
-        onInput: (val) => {
-          vizState.ma.custom_labels_text = val;
-          scheduleVizParamFetch(350);
-        },
-        onCommit: (val) => {
-          vizState.ma.custom_labels_text = val;
-          triggerVizUpdateNow();
         },
       })
     );
@@ -2398,6 +2364,7 @@ function renderVizParamControls() {
   }
 
   renderAdvancedStudioPanel();
+  vizControlsDirty = false;
 }
 
 // ---------------------------------------------------------------------------
@@ -2424,8 +2391,36 @@ function renderAdvancedStudioPanel() {
     })),
   ];
 
-  // 1. OLS Regression toggle (scatter)
+  // 1. OLS Regression + M4 Size/Shape (scatter) & Volcano/MA secondary label controls (kept in Studio popover for >=80% canvas)
   if (ct === "scatter") {
+    const numCols = getNumericColumnNames();
+    const optNumOpts = [{ value: "", label: "None" }, ...numCols.map((c) => ({ value: c, label: c }))];
+    body.appendChild(
+      createSelectField({
+        id: "viz-scatter-size",
+        label: "Point Size (Numeric)",
+        options: optNumOpts,
+        value: vizState.scatter.size || "",
+        disabled: !state.datasetId || numCols.length === 0,
+        onChange: (val) => {
+          vizState.scatter.size = val;
+          triggerVizUpdateNow();
+        },
+      })
+    );
+    body.appendChild(
+      createSelectField({
+        id: "viz-scatter-shape",
+        label: "Point Shape (Group)",
+        options: facetOpts,
+        value: vizState.scatter.shape || "",
+        disabled: !state.datasetId || catOrTextCols.length === 0,
+        onChange: (val) => {
+          vizState.scatter.shape = val;
+          triggerVizUpdateNow();
+        },
+      })
+    );
     body.appendChild(
       createCheckboxField({
         id: "viz-adv-regression",
@@ -2434,6 +2429,82 @@ function renderAdvancedStudioPanel() {
         disabled: !state.datasetId,
         onChange: (checked) => {
           vizState.scatter.regression = checked;
+          triggerVizUpdateNow();
+        },
+      })
+    );
+  } else if (ct === "volcano") {
+    const noNumeric = getNumericColumnNames().length === 0;
+    body.appendChild(
+      createNumberField({
+        id: "viz-volcano-topn",
+        label: "Top Labels",
+        min: 0,
+        max: 50,
+        step: 1,
+        value: vizState.volcano.top_n_labels,
+        disabled: !state.datasetId || noNumeric,
+        onInput: (val, commit) => {
+          const next = clampInt(val, 0, 50, vizState.volcano.top_n_labels);
+          vizState.volcano.top_n_labels = next;
+          if (commit) {
+            triggerVizUpdateNow();
+          } else {
+            scheduleVizParamFetch();
+          }
+          return next;
+        },
+      })
+    );
+    body.appendChild(
+      createSelectField({
+        id: "viz-volcano-rankby",
+        label: "Rank By",
+        options: [
+          { value: "manhattan", label: "Manhattan (FC+p)" },
+          { value: "p_value", label: "Smallest p-value" },
+          { value: "fc", label: "Largest |log2FC|" },
+        ],
+        value: vizState.volcano.rank_by,
+        disabled: !state.datasetId || noNumeric,
+        onChange: (val) => {
+          vizState.volcano.rank_by = val;
+          triggerVizUpdateNow();
+        },
+      })
+    );
+    body.appendChild(
+      createTextField({
+        id: "viz-volcano-custom",
+        label: "Pin Genes",
+        value: vizState.volcano.custom_labels_text,
+        placeholder: "e.g. TP53, BRCA1",
+        disabled: !state.datasetId || noNumeric,
+        onInput: (val) => {
+          vizState.volcano.custom_labels_text = val;
+          scheduleVizParamFetch(350);
+        },
+        onCommit: (val) => {
+          vizState.volcano.custom_labels_text = val;
+          triggerVizUpdateNow();
+        },
+      })
+    );
+  } else if (ct === "ma") {
+    const noNumeric = getNumericColumnNames().length === 0;
+    body.appendChild(
+      createTextField({
+        id: "viz-ma-custom",
+        label: "Pin Genes",
+        value: vizState.ma.custom_labels_text,
+        placeholder: "e.g. TP53, MYC",
+        disabled: !state.datasetId || noNumeric,
+        onInput: (val) => {
+          vizState.ma.custom_labels_text = val;
+          scheduleVizParamFetch(350);
+        },
+        onCommit: (val) => {
+          vizState.ma.custom_labels_text = val;
           triggerVizUpdateNow();
         },
       })
@@ -2594,6 +2665,53 @@ function renderAdvancedStudioPanel() {
       },
     })
   );
+
+  // 7. v3 Workflow Quick Actions (kept inside Studio popover so #viz-controls stays 1 row & >= 80% canvas)
+  const wfRow = document.createElement("div");
+  wfRow.className = "viz-studio-wf-actions";
+
+  const makeWfBtn = (id, text, title, onClick) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.id = id;
+    b.className = "btn btn-secondary btn-xs";
+    b.textContent = text;
+    b.title = title;
+    b.disabled = !state.datasetId;
+    b.addEventListener("click", () => {
+      if (dom.vizAdvancedPanel) {
+        dom.vizAdvancedPanel.open = false;
+      }
+      onClick();
+    });
+    return b;
+  };
+
+  wfRow.appendChild(
+    makeWfBtn(
+      "btn-toggle-axis-shelf",
+      "Drag Axes Shelf",
+      "Toggle draggable Column Shelf & Encoding Wells (M4)",
+      () => emit("toggle-axis-shelf", null)
+    )
+  );
+  wfRow.appendChild(
+    makeWfBtn(
+      "btn-pin-dashboard",
+      "Pin to Dashboard",
+      "Pin current chart as a live synced Dashboard widget (M6)",
+      () => emit("pin-chart-to-dashboard", null)
+    )
+  );
+  wfRow.appendChild(
+    makeWfBtn(
+      "btn-batch-export-figures",
+      "Batch Export Figures\u2026",
+      "Generate a ZIP of publication figures across groups, columns, or files (M2)",
+      () => emit("open-batch-figure-export", null)
+    )
+  );
+  body.appendChild(wfRow);
 }
 
 // ---------------------------------------------------------------------------
@@ -2648,6 +2766,12 @@ export function buildPlotRequestSpec() {
       hover_label: vizState.scatter.hover_label || null,
       pub_mode: pubMode,
     };
+    if (vizState.scatter.size) {
+      base.size = vizState.scatter.size;
+    }
+    if (vizState.scatter.shape) {
+      base.shape = vizState.scatter.shape;
+    }
     if (vizState.scatter.regression) {
       base.regression = true;
     }
@@ -2995,6 +3119,9 @@ function clearCompanionViews() {
     dom.vizCompanionPanel.replaceChildren();
     dom.vizCompanionPanel.hidden = true;
   }
+  if (dom.panelVisualize) {
+    dom.panelVisualize.classList.remove("has-companion");
+  }
 }
 
 function applyAppSurfaceTheme(rawPayload) {
@@ -3182,6 +3309,9 @@ function renderPcaCompanionViews(pcaDetails) {
   grid.appendChild(loadCard);
   dom.vizCompanionPanel.appendChild(grid);
   dom.vizCompanionPanel.hidden = false;
+  if (dom.panelVisualize) {
+    dom.panelVisualize.classList.add("has-companion");
+  }
   dom.pcaScreeCanvas = screeCanvas;
   dom.pcaLoadingsCanvas = loadCanvas;
 
@@ -3295,7 +3425,7 @@ function renderPcaCompanionViews(pcaDetails) {
 
 function clearBrushSelection(restyleCanvas = false) {
   vizState.brushSelection = null;
-  if (dom.vizBrushDrawer) {
+  if (dom.vizBrushDrawer && !Array.isArray(state.lassoRowIndices)) {
     dom.vizBrushDrawer.replaceChildren();
     dom.vizBrushDrawer.hidden = true;
   }
@@ -3489,6 +3619,9 @@ function handlePlotlySelected(eventData) {
     maxY,
   };
   vizState.brushSelection = selection;
+  if (dom.vizAdvancedPanel && dom.vizAdvancedPanel.open) {
+    dom.vizAdvancedPanel.open = false;
+  }
   renderBrushDrawer(selection);
 }
 
@@ -3623,7 +3756,7 @@ export async function requestPlot() {
     if (!result || result.aborted || !result.data || ticket !== vizRenderSeq) {
       return;
     }
-    if (state.activeTab !== "visualize") {
+    if (!isVisualizeVisible()) {
       vizState.dirty = true;
       return;
     }
@@ -3633,6 +3766,11 @@ export async function requestPlot() {
     const layout = data.layout && typeof data.layout === "object" ? data.layout : {};
     const counts = data.counts && typeof data.counts === "object" ? data.counts : {};
     const warnings = Array.isArray(data.warnings) ? data.warnings : [];
+
+    if (typeof counts.total_filtered === "number") {
+      state.filteredRows = counts.total_filtered;
+      emit("row-count-updated", counts.total_filtered);
+    }
 
     clearError();
     applyPubModeCanvasStyle();
@@ -3685,10 +3823,15 @@ export async function requestPlot() {
       return;
     }
 
-    // Attach linked brushing handlers on brushable charts (B32)
+    // Attach bi-directional M3 brushing (with legacy non-customdata fallback for v2 compat)
     if (BRUSHABLE_CHARTS.has(spec.chartType) && typeof dom.vizCanvas.on === "function") {
-      dom.vizCanvas.on("plotly_selected", handlePlotlySelected);
-      dom.vizCanvas.on("plotly_deselect", () => clearBrushSelection(false));
+      bindPlotBrushing(dom.vizCanvas, {
+        chartType: spec.chartType,
+        xCol: spec.params.x || spec.params.a_col || "",
+        yCol: spec.params.y || spec.params.m_col || "",
+        labelCol: spec.params.hover_label || spec.params.label_col || "",
+        onFallbackSelection: handlePlotlySelected,
+      });
     }
 
     // Render PCA companion Scree + Top-10 Loadings charts (B28)
@@ -3704,6 +3847,7 @@ export async function requestPlot() {
     vizState.dirty = false;
     vizState.hasRendered = true;
     syncGlobalDataLensVizState();
+    emit("chart-rendered", { chartType: spec.chartType });
   } catch (err) {
     if (ticket !== vizRenderSeq) {
       return;
@@ -4003,7 +4147,7 @@ export function applyChartConfig(cfg) {
 // ---------------------------------------------------------------------------
 
 export function resizeActivePlot() {
-  if (state.activeTab !== "visualize" || !window.Plotly) {
+  if (!isVisualizeVisible() || !window.Plotly) {
     return;
   }
   if (vizResizeFrame !== null) {
@@ -4011,7 +4155,7 @@ export function resizeActivePlot() {
   }
   vizResizeFrame = window.requestAnimationFrame(() => {
     vizResizeFrame = null;
-    if (state.activeTab !== "visualize" || !window.Plotly) {
+    if (!isVisualizeVisible() || !window.Plotly) {
       return;
     }
     for (const node of [dom.vizCanvas, dom.pcaScreeCanvas, dom.pcaLoadingsCanvas]) {
@@ -4047,16 +4191,23 @@ export function onDatasetLoaded() {
   applyVisionPreviewMode(vizState.advanced.visionMode);
 
   initVizDefaultsForDataset();
-  renderVizParamControls();
   renderVizWarnings([]);
   renderVizStatus(null, null, false);
   renderDeHitBar(null, null);
   updateVizExportButtons();
   syncGlobalDataLensVizState();
 
-  if (state.activeTab === "visualize") {
+  if (isVisualizeVisible()) {
+    renderVizParamControls();
     requestPlot();
   } else {
+    vizControlsDirty = true;
+    if (dom.vizParamControls) {
+      dom.vizParamControls.replaceChildren();
+    }
+    if (dom.vizAdvancedBody) {
+      dom.vizAdvancedBody.replaceChildren();
+    }
     renderVizPlaceholder("Switch to Visualize to render interactive charts.");
   }
 }
@@ -4065,7 +4216,7 @@ export function onFiltersChanged() {
   if (!state.datasetId) {
     return;
   }
-  if (state.activeTab === "visualize") {
+  if (isVisualizeVisible()) {
     requestPlot();
   } else {
     abortRequest("plot");
@@ -4079,6 +4230,9 @@ export function onTabActivated() {
   }
   applyPubModeCanvasStyle();
   applyVisionPreviewMode(vizState.advanced.visionMode);
+  if (vizControlsDirty || (dom.vizParamControls && dom.vizParamControls.childElementCount === 0)) {
+    renderVizParamControls();
+  }
   if (vizState.dirty || !vizState.hasRendered) {
     requestPlot();
   } else {
@@ -4104,10 +4258,12 @@ export function initCharts() {
       if (!VALID_CHART_TYPES.has(nextType)) {
         return;
       }
+      const before = getChartConfig();
       clearVizParamTimer();
       closeAllMultiPopovers();
       vizState.chartType = nextType;
       renderVizParamControls();
+      recordChartHistory(`Chart type -> ${nextType}`, before);
       triggerVizUpdateNow();
     });
   }
@@ -4150,6 +4306,9 @@ export function initCharts() {
   document.addEventListener("keydown", (evt) => {
     if (evt.key === "Escape") {
       closeAllMultiPopovers();
+      if (dom.vizAdvancedPanel && dom.vizAdvancedPanel.open) {
+        dom.vizAdvancedPanel.open = false;
+      }
     }
   });
 
@@ -4169,7 +4328,7 @@ export function initCharts() {
     const adapted = applyAppSurfaceTheme(vizState.rawPlotPayload);
     vizState.lastPlotPayload = adapted;
     if (
-      state.activeTab === "visualize" &&
+      isVisualizeVisible() &&
       window.Plotly &&
       dom.vizCanvas &&
       dom.vizCanvas.classList.contains("js-plotly-plot")

@@ -5,6 +5,7 @@
  * Security invariant: Zero raw HTML string injection sinks. Zero external URLs.
  */
 
+import { BIO_ANALYSES, launchBioAnalysis } from "./bio_assays.js";
 import { CHART_TYPE_OPTIONS } from "./charts.js";
 import {
   byId,
@@ -29,8 +30,8 @@ import {
   state,
 } from "./state.js";
 import { STATS_TESTS, selectStatsTest } from "./stats.js";
-import { selectColumnForInspector } from "./table.js";
-import { redoTransform, undoTransform } from "./transforms.js";
+import { selectColumnForInspector, toggleSparklines, copyTableSelection, setVirtualMode } from "./table.js";
+import { redoUniversal, undoUniversal } from "./history.js";
 import { loadSampleDataset } from "./upload.js";
 
 export const THEME_STORAGE_KEY = "datalens_theme";
@@ -43,9 +44,9 @@ const TOUR_STEPS = [
     body: "Load the bundled biotech sample in 1 click or drag-and-drop CSV, TSV, Excel (.xlsx), Parquet, JSON, or gzipped files up to 1 GB.",
   },
   {
-    title: "2. Nested Filter Pipeline & Quick Facets",
-    targetSelector: "#filter-list",
-    body: "Combine nested AND/OR filter groups, toggle individual rules on/off, use autocomplete & range sliders, or slice rapidly via Quick Facets.",
+    title: "2. On-Demand Filters, Facets & Column Inspector",
+    targetSelector: "#rail-panel-filters",
+    body: "Open Filters & Facets or Column Inspector anytime from the left icon rail. Panels stay closed by default so your table or chart fills over 80% of the window.",
   },
   {
     title: "3. Non-Destructive Transforms & Gene Guard Quality",
@@ -131,9 +132,15 @@ export function initSavedTheme() {
 
 // === Fuzzy Command Palette (Cmd/Ctrl+K — B40) ===
 
+function normalizeSearchText(str) {
+  return String(str || "")
+    .toLowerCase()
+    .replace(/[\u2010-\u2015\u2212]/g, "-");
+}
+
 function fuzzyScore(query, text) {
-  const q = query.trim().toLowerCase();
-  const t = text.toLowerCase();
+  const q = normalizeSearchText(query).trim();
+  const t = normalizeSearchText(text);
   if (!q) {
     return 1;
   }
@@ -155,11 +162,41 @@ function buildCommandRegistry() {
   const cmds = [
     { group: "Workspace", label: "Load Sample Dataset", hint: "Biotech sample", action: () => loadSampleDataset() },
     { group: "Workspace", label: "Upload File", hint: "CSV/TSV/XLSX/Parquet/JSON", action: () => byId("btn-upload")?.click() },
-    { group: "Navigation", label: "Switch to Data Table", hint: "Tab", action: () => emit("request-tab", "table") },
-    { group: "Navigation", label: "Switch to Data Quality & Gene Guard", hint: "Tab", action: () => emit("request-tab", "quality") },
-    { group: "Navigation", label: "Switch to Statistics Workbench", hint: "Tab", action: () => emit("request-tab", "stats") },
-    { group: "Navigation", label: "Switch to Visualize / Publication Studio", hint: "Tab", action: () => emit("request-tab", "visualize") },
-    { group: "Navigation", label: "Switch to Figure Composer", hint: "Tab", action: () => emit("request-tab", "composer") },
+    { group: "Workspace", label: "Import with Preview", hint: "Sheets & type overrides", action: () => byId("btn-import-preview")?.click() },
+    { group: "Workflows", label: "Guided Task: Clean data", hint: "Quality + Transforms", action: () => emit("launch-task", { task: "clean-data", useSample: !state.datasetId }) },
+    { group: "Workflows", label: "Guided Task: Compare groups", hint: "Welch t / ANOVA", action: () => emit("launch-task", { task: "compare-groups", useSample: !state.datasetId }) },
+    { group: "Workflows", label: "Guided Task: Find significant genes", hint: "Volcano DE plot", action: () => emit("launch-task", { task: "find-genes", useSample: !state.datasetId }) },
+    { group: "Workflows", label: "Guided Task: Fit a curve", hint: "OLS regression curve", action: () => emit("launch-task", { task: "fit-curve", useSample: !state.datasetId }) },
+    { group: "Workflows", label: "Guided Task: Make a figure", hint: "Publication Studio", action: () => emit("launch-task", { task: "make-figure", useSample: !state.datasetId }) },
+    { group: "Navigation", label: "Switch to Data Table", hint: "View", action: () => emit("request-tab", "table") },
+    { group: "Navigation", label: "Switch to Data Quality & Gene Guard", hint: "View", action: () => emit("request-tab", "quality") },
+    { group: "Navigation", label: "Switch to Statistics Workbench", hint: "View", action: () => emit("request-tab", "stats") },
+    { group: "Navigation", label: "Switch to Bio Assays & Scientific Workbench", hint: "27 engines", action: () => emit("request-tab", "assays") },
+    { group: "Navigation", label: "Switch to Visualize / Publication Studio", hint: "View", action: () => emit("request-tab", "visualize") },
+    { group: "Navigation", label: "Switch to Figure Composer", hint: "View", action: () => emit("request-tab", "composer") },
+    { group: "Navigation", label: "Open Interactive Dashboard", hint: "View (M6)", action: () => emit("request-tab", "dashboard") },
+    { group: "Navigation", label: "Open Batch Pipeline Runner", hint: "View (M1)", action: () => emit("open-batch-pipeline", null) },
+    { group: "Navigation", label: "Open Batch Figure Export", hint: "ZIP Figures (M2)", action: () => emit("open-batch-figure-export", null) },
+    { group: "Split View", label: "Split View: Table + Chart", hint: "Side-by-side (M5)", action: () => emit("request-split-view", { mode: "table-chart" }) },
+    { group: "Split View", label: "Split View: Chart + Stats", hint: "Side-by-side (M5)", action: () => emit("request-split-view", { mode: "chart-stats" }) },
+    { group: "Split View", label: "Split View: Table + Stats", hint: "Side-by-side (M5)", action: () => emit("request-split-view", { mode: "table-stats" }) },
+    { group: "Split View", label: "Exit Split View", hint: "Single panel", action: () => emit("request-split-view", { mode: "single" }) },
+    { group: "Dashboard", label: "Auto-Build Dashboard", hint: "KPI + Chart + Table", action: () => emit("auto-build-dashboard", null) },
+    { group: "Dashboard", label: "Pin Current Chart to Dashboard", hint: "Live widget", action: () => emit("pin-chart-to-dashboard", null) },
+    { group: "Visualize", label: "Toggle Drag-to-Axes Shelf", hint: "Column Shelf (M4)", action: () => { emit("request-tab", "visualize"); emit("toggle-axis-shelf", null); } },
+    { group: "Transforms", label: "Unpivot / Melt Wide Table", hint: "Wide to Long", action: () => emit("open-unpivot-modal", { mode: "unpivot" }) },
+    { group: "Transforms", label: "Unpivot 96/384-Well Plate Grid", hint: "Plate Matrix to Tidy", action: () => emit("open-unpivot-modal", { mode: "plate" }) },
+    { group: "Transforms", label: "Extract Metadata Tokens", hint: "Delimiter / Regex", action: () => emit("open-extract-tokens-modal", null) },
+    { group: "Workspace", label: "View Instrument Metadata", hint: "Skipped preamble", action: () => emit("open-instrument-meta", null) },
+    { group: "Panels", label: "Open Filters & Quick Facets Panel", hint: "Side drawer", action: () => emit("open-side-panel", "filters") },
+    { group: "Panels", label: "Open Column Inspector Panel", hint: "Side drawer", action: () => emit("open-side-panel", "inspector") },
+    { group: "Panels", label: "Open Transforms & Step History Panel", hint: "Side drawer", action: () => emit("open-side-panel", "transforms") },
+    { group: "Panels", label: "Toggle Side Panel Drawer", hint: "Expand / Collapse", action: () => byId("btn-toggle-sidebar")?.click() },
+    { group: "Table", label: "Add Filter Rule", hint: "Filters", action: () => { emit("open-side-panel", "filters"); byId("btn-add-filter")?.click(); } },
+    { group: "Table", label: "Reset All Filters", hint: "Clear", action: () => byId("btn-reset-filters")?.click() },
+    { group: "Table", label: "Toggle Virtual Scroll Mode", hint: state.virtualMode ? "On" : "Off", action: () => setVirtualMode(!state.virtualMode) },
+    { group: "Table", label: "Toggle Header Sparklines", hint: state.showSparklines ? "On" : "Off", action: () => toggleSparklines() },
+    { group: "Table", label: "Copy Table Selection as TSV", hint: "Cmd/Ctrl+C", action: () => copyTableSelection() },
     { group: "Appearance", label: "Toggle Dark / Light Theme", hint: state.theme, action: () => toggleTheme() },
     {
       group: "Appearance",
@@ -173,8 +210,10 @@ function buildCommandRegistry() {
         }
       },
     },
-    { group: "Transforms", label: "Undo Last Transform", hint: "Cmd/Ctrl+Z", action: () => undoTransform() },
-    { group: "Transforms", label: "Redo Transform", hint: "Cmd/Ctrl+Shift+Z", action: () => redoTransform() },
+    { group: "History", label: "Undo Last Action", hint: "Cmd/Ctrl+Z", action: () => undoUniversal() },
+    { group: "History", label: "Redo Action", hint: "Cmd/Ctrl+Shift+Z", action: () => redoUniversal() },
+    { group: "Export", label: "Copy Reproducible Pandas Code", hint: "Clipboard", action: () => byId("btn-copy-code")?.click() },
+    { group: "Export", label: "Inspect Reproducible Python Code", hint: "Modal", action: () => byId("btn-view-code")?.click() },
     { group: "Export", label: "Export Filtered CSV", hint: ".csv", action: () => exportFilteredData("csv") },
     { group: "Export", label: "Export Filtered TSV", hint: ".tsv", action: () => exportFilteredData("tsv") },
     { group: "Export", label: "Export Python Analysis Script", hint: ".py", action: () => exportPythonScript() },
@@ -182,11 +221,13 @@ function buildCommandRegistry() {
     { group: "Export", label: "Export Offline HTML Report", hint: ".html", action: () => exportOfflineHtmlReport() },
     { group: "Project", label: "Save Workspace Project Bundle", hint: ".datalens.json", action: () => saveProjectBundle() },
     { group: "Project", label: "Load Workspace Project Bundle", hint: ".datalens.json", action: () => byId("btn-load-project")?.click() },
+    { group: "Project", label: "Join Datasets", hint: "Merge tables", action: () => byId("btn-open-join")?.click() },
+    { group: "Project", label: "Concatenate Datasets", hint: "Stack tables", action: () => byId("btn-open-concat")?.click() },
     { group: "Help", label: "Open Help & Shortcuts Guide", hint: "?", action: () => openHelpModal("shortcuts") },
     { group: "Help", label: "Start Interactive Quick Tour", hint: "5 steps", action: () => startInteractiveTour() },
   ];
 
-  // Jump to any column
+  // Jump to any column (all columns searchable; render capped to 30 results)
   for (const col of state.columns || []) {
     cmds.push({
       group: "Columns",
@@ -194,6 +235,7 @@ function buildCommandRegistry() {
       hint: col.type,
       action: () => {
         emit("request-tab", "table");
+        emit("open-side-panel", "inspector");
         selectColumnForInspector(col.name);
       },
     });
@@ -226,6 +268,16 @@ function buildCommandRegistry() {
         emit("request-tab", "stats");
         selectStatsTest(st.id);
       },
+    });
+  }
+
+  // Launch Bio / Scientific Assay Analysis (all 27 engines)
+  for (const bio of BIO_ANALYSES) {
+    cmds.push({
+      group: "Bio & Assays",
+      label: `Bio: ${bio.label}`,
+      hint: bio.keywords,
+      action: () => launchBioAnalysis(bio.id),
     });
   }
 
@@ -341,8 +393,8 @@ function renderHelpContent() {
   if (activeHelpTab === "shortcuts") {
     const shortcuts = [
       ["Cmd/Ctrl + K", "Open fuzzy Command Palette"],
-      ["Cmd/Ctrl + Z", "Undo last non-destructive transform"],
-      ["Cmd/Ctrl + Shift + Z", "Redo transform step"],
+      ["Cmd/Ctrl + Z", "Undo last action (transform, filter, chart, plate, dashboard)"],
+      ["Cmd/Ctrl + Shift + Z", "Redo undone action"],
       ["Shift + Click (Sort)", "Add secondary/tertiary column sort"],
       ["?", "Open Help & Keyboard Shortcuts"],
       ["Escape", "Close open modal, palette, or popover"],
@@ -617,16 +669,16 @@ export function bindUxEvents() {
     if (mod && evt.key.toLowerCase() === "z") {
       evt.preventDefault();
       if (evt.shiftKey) {
-        redoTransform();
+        redoUniversal();
       } else {
-        undoTransform();
+        undoUniversal();
       }
       return;
     }
 
     if (mod && evt.key.toLowerCase() === "y") {
       evt.preventDefault();
-      redoTransform();
+      redoUniversal();
       return;
     }
 

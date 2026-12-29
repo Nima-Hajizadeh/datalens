@@ -6,7 +6,12 @@
  * Security invariant: Pure DOM & createElementNS SVG construction only.
  */
 
-import { ApiError, fetchJson, isRequestActive } from "./api.js";
+import {
+  ApiError,
+  consumeCachedJsonResponseSync,
+  fetchJson,
+  isRequestActive,
+} from "./api.js";
 import {
   byId,
   clearChildren,
@@ -37,6 +42,10 @@ const VIRTUAL_CHUNK_SIZE = 200;
 const VIRTUAL_ROW_HEIGHT = 32;
 const VIRTUAL_OVERSCAN = 10;
 const VIRTUAL_MAX_DOM_ROWS = 52;
+const H_VIRTUAL_COL_THRESHOLD = 24;
+const H_COL_OVERSCAN = 3;
+const DEFAULT_COL_WIDTH = 148;
+const MAX_CHECKLIST_ITEMS = 80;
 const MIN_COL_WIDTH = 72;
 const MAX_COL_WIDTH = 640;
 
@@ -48,11 +57,16 @@ const SPARKLINE_CAT_PALETTE = [
   "#EC4899",
 ];
 
-// Virtual scroll state
+// Virtual scroll state (vertical + 2D horizontal column windowing for wide tables)
 const virtualChunks = new Map(); // chunkIndex -> rows[][]
+const virtualRowIndicesChunks = new Map(); // chunkIndex -> number[]
 const pendingChunks = new Set();
 let virtualFilterSignature = "";
 let virtualRafId = null;
+let lastRenderWindowKey = "";
+let lastHeaderSignature = "";
+let checklistSearchQuery = "";
+let colContextMenuTarget = null;
 
 // Global search debounce timer
 let searchDebounceTimer = null;
@@ -153,17 +167,34 @@ export function closeColumnsPopover() {
   if (toggleBtn) {
     toggleBtn.setAttribute("aria-expanded", "false");
   }
+  if (state.columns.length > 60) {
+    clearChildren(byId("columns-checklist"));
+  }
 }
 
 export function renderColumnsChecklist() {
   const checklist = byId("columns-checklist");
+  updateColumnsToggleLabel();
   if (!checklist) {
     return;
   }
-  clearChildren(checklist);
-  updateColumnsToggleLabel();
+  const popover = byId("columns-popover");
+  if (popover && popover.hidden) {
+    if (state.columns.length > 60) {
+      clearChildren(checklist);
+    }
+    return;
+  }
 
-  for (const col of state.columns) {
+  clearChildren(checklist);
+  const query = checklistSearchQuery.trim().toLowerCase();
+  const matching = query
+    ? state.columns.filter((c) => c.name.toLowerCase().includes(query))
+    : state.columns;
+  const capped = matching.slice(0, MAX_CHECKLIST_ITEMS);
+
+  const frag = document.createDocumentFragment();
+  for (const col of capped) {
     const checkbox = el("input", {
       type: "checkbox",
       checked: !state.hiddenColumns.has(col.name),
@@ -174,6 +205,7 @@ export function renderColumnsChecklist() {
           state.hiddenColumns.add(col.name);
         }
         updateColumnsToggleLabel();
+        lastRenderWindowKey = "";
         renderTable();
         if (state.searchVisibleOnly && state.globalSearch) {
           emit("filters-changed", { immediate: true });
@@ -186,8 +218,24 @@ export function renderColumnsChecklist() {
       el("span", { className: `col-type-dot type-${col.type}`, title: col.type }),
       el("span", { className: "col-check-name", text: col.name, title: col.name }),
     ]);
-    checklist.appendChild(row);
+    frag.appendChild(row);
   }
+  if (matching.length > capped.length) {
+    frag.appendChild(
+      el("div", {
+        className: "columns-popover-note",
+        text: `Showing ${capped.length} of ${formatInt(matching.length)} matching columns — type above to narrow.`,
+      })
+    );
+  } else if (capped.length === 0) {
+    frag.appendChild(
+      el("div", {
+        className: "columns-popover-note",
+        text: "No matching columns.",
+      })
+    );
+  }
+  checklist.appendChild(frag);
 }
 
 // === Visible & Pinned Column Ordering ===
@@ -231,13 +279,117 @@ export function toggleColumnPin(colName) {
   } else {
     state.pinnedColumns.add(colName);
   }
+  lastRenderWindowKey = "";
   renderTable();
+}
+
+function getColumnWidthPx(colName) {
+  return state.columnWidths.get(colName) || DEFAULT_COL_WIDTH;
+}
+
+/**
+ * Compute horizontal column viewport slice for wide tables (> 24 visible columns).
+ * Uses O(N) prefix-sum geometry and binary search with zero DOM reflows.
+ */
+function computeHorizontalColumnSlice(visibleEntries) {
+  const isHVirtual = visibleEntries.length > H_VIRTUAL_COL_THRESHOLD;
+  if (!isHVirtual) {
+    return {
+      isHVirtual: false,
+      pinnedEntries: [],
+      windowEntries: visibleEntries,
+      renderedEntries: visibleEntries,
+      leftSpacerW: 0,
+      rightSpacerW: 0,
+      totalTableW: 0,
+      colStart: 0,
+      colEnd: visibleEntries.length,
+    };
+  }
+
+  const pinnedEntries = [];
+  const unpinnedEntries = [];
+  for (const entry of visibleEntries) {
+    if (entry.pinned) {
+      pinnedEntries.push(entry);
+    } else {
+      unpinnedEntries.push(entry);
+    }
+  }
+
+  let pinnedTotalW = 0;
+  for (const entry of pinnedEntries) {
+    pinnedTotalW += getColumnWidthPx(entry.colName);
+  }
+
+  const n = unpinnedEntries.length;
+  const offsets = new Array(n + 1);
+  offsets[0] = 0;
+  for (let i = 0; i < n; i += 1) {
+    offsets[i + 1] = offsets[i] + getColumnWidthPx(unpinnedEntries[i].colName);
+  }
+  const totalUnpinnedW = offsets[n];
+
+  const scroll = byId("table-scroll");
+  const scrollLeft = scroll ? Math.max(0, scroll.scrollLeft) : 0;
+  const viewW = Math.max(320, (scroll && scroll.clientWidth > 0 ? scroll.clientWidth : 1200) - pinnedTotalW);
+
+  // Binary search first visible unpinned column
+  let lo = 0;
+  let hi = n;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (offsets[mid + 1] <= scrollLeft) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  const firstVis = lo;
+
+  // Binary search end visible unpinned column
+  const rightEdge = scrollLeft + viewW;
+  lo = firstVis;
+  hi = n;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (offsets[mid] < rightEdge) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  const lastVis = lo;
+
+  const colStart = Math.max(0, firstVis - H_COL_OVERSCAN);
+  const colEnd = Math.min(n, Math.max(colStart + 1, lastVis + H_COL_OVERSCAN));
+
+  const windowEntries = unpinnedEntries.slice(colStart, colEnd);
+  const leftSpacerW = offsets[colStart];
+  const rightSpacerW = Math.max(0, totalUnpinnedW - offsets[colEnd]);
+
+  return {
+    isHVirtual: true,
+    pinnedEntries,
+    windowEntries,
+    renderedEntries: [...pinnedEntries, ...windowEntries],
+    leftSpacerW,
+    rightSpacerW,
+    totalTableW: pinnedTotalW + totalUnpinnedW,
+    colStart,
+    colEnd,
+  };
 }
 
 function applyPinnedOffsets() {
   const tableHead = byId("table-head");
   const tableBody = byId("table-body");
   if (!tableHead || !tableBody) {
+    return;
+  }
+
+  // Fast-path: zero work when no columns are pinned
+  if (state.pinnedColumns.size === 0) {
     return;
   }
 
@@ -256,7 +408,7 @@ function applyPinnedOffsets() {
       const measured =
         (colName && state.columnWidths.get(colName)) ||
         Math.ceil(th.getBoundingClientRect().width) ||
-        140;
+        DEFAULT_COL_WIDTH;
       cumulativeLeft += measured;
       lastPinnedIndex = idx;
     } else {
@@ -543,19 +695,28 @@ function buildSparklineElement(profile) {
       "aria-hidden": "true",
     });
 
+    // Single <path> SVG sparkline (2 DOM nodes instead of 14 <rect>s for wide-table performance)
+    let pathD = "";
     for (let i = 0; i < bins.length; i += 1) {
       const cnt = bins[i];
-      const barH = cnt > 0 ? Math.max(2, Math.round((cnt / maxBin) * (height - 3))) : 1;
-      const x = i * (barW + barGap);
+      if (cnt <= 0) {
+        continue;
+      }
+      const barH = Math.max(2, Math.round((cnt / maxBin) * (height - 3)));
+      const x = (i * (barW + barGap)).toFixed(1);
       const y = height - 2 - barH;
+      pathD += `M${x},${y}h${barW.toFixed(1)}v${barH}h-${barW.toFixed(1)}Z`;
+    }
+    if (pathD) {
+      svg.appendChild(svgEl("path", { d: pathD, className: "spark-bar" }));
+    } else {
       svg.appendChild(
         svgEl("rect", {
-          x: x.toFixed(1),
-          y: String(y),
-          width: barW.toFixed(1),
-          height: String(barH),
-          rx: "0.75",
-          className: cnt > 0 ? "spark-bar" : "spark-bar-empty",
+          x: "0",
+          y: String(height - 3),
+          width: String(width),
+          height: "1.5",
+          className: "spark-bar-empty",
         })
       );
     }
@@ -738,6 +899,9 @@ export function toggleSparklines() {
 // === Cell Selection & Copy to Clipboard as TSV (B13) ===
 
 function clearCellSelection() {
+  if (!selectionAnchor && !selectionEnd) {
+    return;
+  }
   selectionAnchor = null;
   selectionEnd = null;
   const tableBody = byId("table-body");
@@ -882,8 +1046,10 @@ function setTableLoading(isLoading) {
 
 export function resetVirtualCache() {
   virtualChunks.clear();
+  virtualRowIndicesChunks.clear();
   pendingChunks.clear();
   virtualFilterSignature = "";
+  lastRenderWindowKey = "";
   const scroll = byId("table-scroll");
   if (scroll && state.virtualMode) {
     scroll.scrollTop = 0;
@@ -965,188 +1131,380 @@ export function setVirtualMode(enabled) {
   }
 }
 
+// === Column Header Contextual ⋯ Menu (V3-07) ===
+
+export function closeColumnContextMenu() {
+  const menu = byId("col-context-menu");
+  if (menu) {
+    menu.hidden = true;
+    clearChildren(menu);
+  }
+  colContextMenuTarget = null;
+}
+
+function openColumnContextMenu(anchorBtn, colName, colType) {
+  const menu = byId("col-context-menu");
+  if (!menu) {
+    return;
+  }
+  if (!menu.hidden && colContextMenuTarget === colName) {
+    closeColumnContextMenu();
+    return;
+  }
+  colContextMenuTarget = colName;
+  clearChildren(menu);
+
+  const isPinned = state.pinnedColumns.has(colName);
+  const addItem = (label, meta, onClick) => {
+    menu.appendChild(
+      el(
+        "button",
+        {
+          type: "button",
+          className: "dropdown-item",
+          role: "menuitem",
+          onClick: () => {
+            closeColumnContextMenu();
+            onClick();
+          },
+        },
+        [el("span", { text: label }), el("span", { className: "dropdown-meta", text: meta })]
+      )
+    );
+  };
+
+  addItem("Inspect Column Stats", "inspector", () => selectColumnForInspector(colName));
+  addItem(`Filter by ${colName}...`, "filter", () => emit("quick-filter-column", { column: colName }));
+  addItem(
+    colType === "numeric" ? `Plot Histogram (${colName})` : `Plot Bar Chart (${colName})`,
+    "chart",
+    () => emit("quick-plot-column", { column: colName, colType })
+  );
+  if (colType === "numeric") {
+    addItem("Transform: log2(x + 1)", "biotech", () => emit("quick-transform-column", { column: colName, preset: "log2p1" }));
+    addItem("Transform: Z-Score", "biotech", () => emit("quick-transform-column", { column: colName, preset: "zscore" }));
+  } else {
+    addItem("Find & Merge Typos...", "clean", () => emit("open-typo-clustering", { column: colName }));
+  }
+  menu.appendChild(el("div", { className: "dropdown-divider", role: "separator" }));
+  addItem(isPinned ? "Unpin Column" : "Pin Column Left", "layout", () => toggleColumnPin(colName));
+  addItem("Hide Column", "display", () => {
+    state.hiddenColumns.add(colName);
+    updateColumnsToggleLabel();
+    lastRenderWindowKey = "";
+    renderTable();
+  });
+
+  const rect = anchorBtn.getBoundingClientRect();
+  const menuW = 248;
+  const left = Math.max(8, Math.min(window.innerWidth - menuW - 8, Math.round(rect.right - menuW)));
+  const top = Math.min(window.innerHeight - 240, Math.round(rect.bottom + 4));
+  menu.style.left = `${left}px`;
+  menu.style.top = `${top}px`;
+  menu.style.right = "auto";
+  menu.hidden = false;
+}
+
 // === Table Header & Body Rendering ===
 
-function renderTableHeader(visibleEntries) {
+function buildHeaderCellElement(entry, isMultiSort, isHVirtual) {
+  const { colName, index: colIndex, colType, pinned } = entry;
+  const sortIdx = state.sort.findIndex((s) => s.column === colName);
+  const sortSpec = sortIdx >= 0 ? state.sort[sortIdx] : null;
+  const isSorted = sortSpec !== null || (state.sort.length === 0 && state.sortBy === colName);
+  const activeDir = sortSpec ? sortSpec.dir : state.sortDir;
+
+  const ariaSort = isSorted
+    ? activeDir === "asc"
+      ? "ascending"
+      : "descending"
+    : "none";
+
+  const clsParts = [];
+  if (state.selectedColumn === colName) clsParts.push("col-inspected");
+  if (pinned) clsParts.push("col-pinned");
+
+  const th = el("th", {
+    scope: "col",
+    "aria-sort": ariaSort,
+    dataset: { column: colName },
+    className: clsParts.join(" "),
+  });
+
+  const explicitWidth = state.columnWidths.get(colName);
+  const resolvedW = explicitWidth || (isHVirtual ? DEFAULT_COL_WIDTH : null);
+  if (resolvedW) {
+    const px = `${resolvedW}px`;
+    th.style.width = px;
+    th.style.minWidth = px;
+    th.style.maxWidth = px;
+  }
+
+  const inner = el("div", { className: "th-inner" });
+
+  // 1. Inspect column button (preserves exact v1 .col-name-btn / .col-name-label)
+  const nameBtn = el(
+    "button",
+    {
+      type: "button",
+      className: "col-name-btn",
+      title: `Inspect column: ${colName} (${colType})`,
+      onClick: () => selectColumnForInspector(colName),
+    },
+    [
+      el("span", { className: `col-type-dot type-${colType}`, "aria-hidden": "true" }),
+      el("span", { className: "col-name-label", text: colName }),
+    ]
+  );
+
+  // 2. Pin column toggle (B13)
+  const pinBtn = el(
+    "button",
+    {
+      type: "button",
+      className: "col-pin-btn" + (pinned ? " pin-active" : ""),
+      "aria-pressed": String(pinned),
+      "aria-label": pinned ? `Unpin column ${colName}` : `Pin column ${colName} to left`,
+      title: pinned ? `Unpin ${colName}` : `Pin ${colName} to left`,
+      onClick: (evt) => {
+        evt.stopPropagation();
+        toggleColumnPin(colName);
+      },
+    },
+    [svgIcon(pinned ? "pin-filled" : "pin", 12)]
+  );
+
+  // 3. Separate sort button (v1 single click + Shift+Click multi-sort B12)
+  let sortSymbol = "\u2195";
+  let sortTitle = `Sort by ${colName} (Shift+Click for multi-sort)`;
+  let sortAria = `Sort by ${colName}`;
+  if (isSorted && activeDir === "asc") {
+    sortSymbol = isMultiSort && sortIdx >= 0 ? `${sortIdx + 1}\u25B2` : "\u25B2";
+    sortTitle = `Sorted ascending by ${colName} (click for descending; Shift+Click for multi-sort)`;
+    sortAria = `Sort by ${colName}, currently ascending`;
+  } else if (isSorted && activeDir === "desc") {
+    sortSymbol = isMultiSort && sortIdx >= 0 ? `${sortIdx + 1}\u25BC` : "\u25BC";
+    sortTitle = `Sorted descending by ${colName} (click to clear; Shift+Click for multi-sort)`;
+    sortAria = `Sort by ${colName}, currently descending`;
+  }
+
+  const sortBtn = el("button", {
+    type: "button",
+    className: "col-sort-btn" + (isSorted ? " sort-active" : ""),
+    text: sortSymbol,
+    title: sortTitle,
+    "aria-label": sortAria,
+    onClick: (evt) => {
+      evt.stopPropagation();
+      toggleColumnSort(colName, Boolean(evt.shiftKey));
+    },
+  });
+
+  // 4. Contextual ⋯ column action menu (V3-07)
+  const menuBtn = el("button", {
+    type: "button",
+    className: "col-menu-btn",
+    text: "\u2026",
+    title: `Actions for ${colName}`,
+    "aria-label": `Column actions for ${colName}`,
+    "aria-haspopup": "menu",
+    onClick: (evt) => {
+      evt.stopPropagation();
+      openColumnContextMenu(menuBtn, colName, colType);
+    },
+  });
+
+  inner.appendChild(nameBtn);
+  inner.appendChild(pinBtn);
+  inner.appendChild(sortBtn);
+  inner.appendChild(menuBtn);
+
+  const sparkSlot = el("div", {
+    className: "col-sparkline-slot",
+    dataset: { column: colName },
+    hidden: true,
+  });
+
+  th.appendChild(inner);
+  th.appendChild(sparkSlot);
+  attachResizeHandle(th, colName, colIndex);
+  emit("table-header-built", { th, colName });
+  return th;
+}
+
+function buildHeaderSignature(slice) {
+  const parts = [
+    state.datasetId || "",
+    slice.isHVirtual ? "1" : "0",
+    String(slice.leftSpacerW || 0),
+    String(slice.rightSpacerW || 0),
+    String(slice.totalTableW || 0),
+    state.selectedColumn || "",
+    state.showSparklines ? "1" : "0",
+    state.sortBy || "",
+    state.sortDir || "",
+    JSON.stringify(state.sort || []),
+  ];
+  if (slice.isHVirtual) {
+    parts.push("P");
+    for (const e of slice.pinnedEntries) {
+      parts.push(`${e.colName}:${e.colType}:${state.columnWidths.get(e.colName) || ""}`);
+    }
+  }
+  parts.push("W");
+  for (const e of slice.windowEntries) {
+    parts.push(
+      `${e.colName}:${e.colType}:${e.pinned ? "1" : "0"}:${state.columnWidths.get(e.colName) || ""}`
+    );
+  }
+  return parts.join("|");
+}
+
+function renderTableHeader(slice) {
   const tableHead = byId("table-head");
+  const dataTable = byId("data-table");
   if (!tableHead) {
     return;
   }
+
+  const headerSig = buildHeaderSignature(slice);
+  if (headerSig === lastHeaderSignature && tableHead.children.length > 0) {
+    // Headers and showSparklines state are unchanged; fetchColumnProfiles() and
+    // toggleSparklines() already patch sparkline SVGs whenever profiles update.
+    return;
+  }
+  lastHeaderSignature = headerSig;
+
   clearChildren(tableHead);
+
+  if (dataTable) {
+    dataTable.classList.toggle("is-h-virtual", slice.isHVirtual);
+    dataTable.style.width = slice.isHVirtual ? `${slice.totalTableW}px` : "";
+  }
 
   const headRow = el("tr");
   const isMultiSort = state.sort.length > 1;
 
-  for (const entry of visibleEntries) {
-    const { colName, index: colIndex, colType, pinned } = entry;
-    const sortIdx = state.sort.findIndex((s) => s.column === colName);
-    const sortSpec = sortIdx >= 0 ? state.sort[sortIdx] : null;
-    const isSorted = sortSpec !== null || (state.sort.length === 0 && state.sortBy === colName);
-    const activeDir = sortSpec ? sortSpec.dir : state.sortDir;
-
-    const ariaSort = isSorted
-      ? activeDir === "asc"
-        ? "ascending"
-        : "descending"
-      : "none";
-
-    const th = el("th", {
-      scope: "col",
-      "aria-sort": ariaSort,
-      dataset: { column: colName },
-      className:
-        (state.selectedColumn === colName ? "col-inspected" : "") +
-        (pinned ? " col-pinned" : ""),
-    });
-
-    const explicitWidth = state.columnWidths.get(colName);
-    if (explicitWidth) {
-      const px = `${explicitWidth}px`;
-      th.style.width = px;
-      th.style.minWidth = px;
-      th.style.maxWidth = px;
+  if (!slice.isHVirtual) {
+    for (const entry of slice.windowEntries) {
+      headRow.appendChild(buildHeaderCellElement(entry, isMultiSort, false));
     }
-
-    const inner = el("div", { className: "th-inner" });
-
-    // 1. Inspect column button (preserves exact v1 .col-name-btn / .col-name-label)
-    const nameBtn = el(
-      "button",
-      {
-        type: "button",
-        className: "col-name-btn",
-        title: `Inspect column: ${colName} (${colType})`,
-        onClick: () => selectColumnForInspector(colName),
-      },
-      [
-        el("span", { className: `col-type-dot type-${colType}`, "aria-hidden": "true" }),
-        el("span", { className: "col-name-label", text: colName }),
-      ]
-    );
-
-    // 2. Pin column toggle (B13)
-    const pinBtn = el(
-      "button",
-      {
-        type: "button",
-        className: "col-pin-btn" + (pinned ? " pin-active" : ""),
-        "aria-pressed": String(pinned),
-        "aria-label": pinned ? `Unpin column ${colName}` : `Pin column ${colName} to left`,
-        title: pinned ? `Unpin ${colName}` : `Pin ${colName} to left`,
-        onClick: (evt) => {
-          evt.stopPropagation();
-          toggleColumnPin(colName);
-        },
-      },
-      [svgIcon(pinned ? "pin-filled" : "pin", 12)]
-    );
-
-    // 3. Separate sort button (v1 single click + Shift+Click multi-sort B12)
-    let sortSymbol = "\u2195";
-    let sortTitle = `Sort by ${colName} (Shift+Click for multi-sort)`;
-    let sortAria = `Sort by ${colName}`;
-    if (isSorted && activeDir === "asc") {
-      sortSymbol = isMultiSort && sortIdx >= 0 ? `${sortIdx + 1}\u25B2` : "\u25B2";
-      sortTitle = `Sorted ascending by ${colName} (click for descending; Shift+Click for multi-sort)`;
-      sortAria = `Sort by ${colName}, currently ascending`;
-    } else if (isSorted && activeDir === "desc") {
-      sortSymbol = isMultiSort && sortIdx >= 0 ? `${sortIdx + 1}\u25BC` : "\u25BC";
-      sortTitle = `Sorted descending by ${colName} (click to clear; Shift+Click for multi-sort)`;
-      sortAria = `Sort by ${colName}, currently descending`;
+  } else {
+    for (const entry of slice.pinnedEntries) {
+      headRow.appendChild(buildHeaderCellElement(entry, isMultiSort, true));
     }
-
-    const sortBtn = el("button", {
-      type: "button",
-      className: "col-sort-btn" + (isSorted ? " sort-active" : ""),
-      text: sortSymbol,
-      title: sortTitle,
-      "aria-label": sortAria,
-      onClick: (evt) => {
-        evt.stopPropagation();
-        toggleColumnSort(colName, Boolean(evt.shiftKey));
-      },
-    });
-
-    inner.appendChild(nameBtn);
-    inner.appendChild(pinBtn);
-    inner.appendChild(sortBtn);
-
-    const sparkSlot = el("div", {
-      className: "col-sparkline-slot",
-      dataset: { column: colName },
-      hidden: true,
-    });
-
-    th.appendChild(inner);
-    th.appendChild(sparkSlot);
-    attachResizeHandle(th, colName, colIndex);
-    headRow.appendChild(th);
+    if (slice.leftSpacerW > 0) {
+      const spL = el("th", {
+        className: "virtual-col-spacer",
+        "aria-hidden": "true",
+        style: { width: `${slice.leftSpacerW}px`, minWidth: `${slice.leftSpacerW}px`, maxWidth: `${slice.leftSpacerW}px` },
+      });
+      headRow.appendChild(spL);
+    }
+    for (const entry of slice.windowEntries) {
+      headRow.appendChild(buildHeaderCellElement(entry, isMultiSort, true));
+    }
+    if (slice.rightSpacerW > 0) {
+      const spR = el("th", {
+        className: "virtual-col-spacer",
+        "aria-hidden": "true",
+        style: { width: `${slice.rightSpacerW}px`, minWidth: `${slice.rightSpacerW}px`, maxWidth: `${slice.rightSpacerW}px` },
+      });
+      headRow.appendChild(spR);
+    }
   }
 
   tableHead.appendChild(headRow);
   patchHeaderSparklines();
 }
 
-function buildDataRowElement(rowData, globalRowIdx, visibleEntries, selectionBounds) {
-  const tr = el("tr", { dataset: { rowIdx: String(globalRowIdx) } });
+function buildCellElement(entry, cIdx, val, globalRowIdx, selectionBounds) {
+  const td = el("td", {
+    dataset: { colIdx: String(cIdx) },
+    tabIndex: -1,
+  });
 
-  for (let cIdx = 0; cIdx < visibleEntries.length; cIdx += 1) {
-    const entry = visibleEntries[cIdx];
-    const val = rowData[entry.index];
-    const td = el("td", {
-      dataset: { colIdx: String(cIdx) },
-      tabIndex: -1,
-    });
-
-    if (entry.colType === "numeric") {
-      td.classList.add("cell-numeric");
-    }
-
-    if (val === null || val === undefined) {
-      td.classList.add("cell-missing");
-      td.textContent = "\u2014";
-    } else if (entry.colType === "numeric") {
-      const formatted = formatCellNumber(val);
-      if (formatted === "Inf" || formatted === "-Inf") {
-        td.classList.add("cell-nonfinite");
-      }
-      td.textContent = formatted;
-      td.title = formatted;
-    } else {
-      const strVal = String(val);
-      td.textContent = strVal;
-      if (strVal.length > 36) {
-        td.title = strVal;
-      }
-    }
-
-    if (
-      selectionBounds &&
-      globalRowIdx >= selectionBounds.r0 &&
-      globalRowIdx <= selectionBounds.r1 &&
-      cIdx >= selectionBounds.c0 &&
-      cIdx <= selectionBounds.c1
-    ) {
-      td.classList.add("cell-selected");
-    }
-
-    td.addEventListener("click", (evt) => {
-      if (evt.shiftKey && selectionAnchor) {
-        selectionEnd = { rowIdx: globalRowIdx, colIdx: cIdx };
-      } else {
-        selectionAnchor = { rowIdx: globalRowIdx, colIdx: cIdx };
-        selectionEnd = { rowIdx: globalRowIdx, colIdx: cIdx };
-      }
-      paintCellSelection();
-    });
-
-    tr.appendChild(td);
+  if (entry.colType === "numeric") {
+    td.classList.add("cell-numeric");
   }
 
+  if (val === null || val === undefined) {
+    td.classList.add("cell-missing");
+    td.textContent = "\u2014";
+  } else if (entry.colType === "numeric") {
+    const formatted = formatCellNumber(val);
+    if (formatted === "Inf" || formatted === "-Inf") {
+      td.classList.add("cell-nonfinite");
+    }
+    td.textContent = formatted;
+    td.title = formatted;
+  } else {
+    const strVal = String(val);
+    td.textContent = strVal;
+    if (strVal.length > 36) {
+      td.title = strVal;
+    }
+  }
+
+  if (
+    selectionBounds &&
+    globalRowIdx >= selectionBounds.r0 &&
+    globalRowIdx <= selectionBounds.r1 &&
+    cIdx >= selectionBounds.c0 &&
+    cIdx <= selectionBounds.c1
+  ) {
+    td.classList.add("cell-selected");
+  }
+  return td;
+}
+
+function buildDataRowElement(rowData, globalRowIdx, slice, selectionBounds, canonicalRowIdx = null) {
+  const ds = { rowIdx: String(globalRowIdx) };
+  if (typeof canonicalRowIdx === "number" && Number.isInteger(canonicalRowIdx) && canonicalRowIdx >= 0) {
+    ds.rowIndex = String(canonicalRowIdx);
+  }
+  const tr = el("tr", { dataset: ds });
+
+  if (!slice.isHVirtual) {
+    for (let cIdx = 0; cIdx < slice.windowEntries.length; cIdx += 1) {
+      const entry = slice.windowEntries[cIdx];
+      tr.appendChild(buildCellElement(entry, cIdx, rowData[entry.index], globalRowIdx, selectionBounds));
+    }
+    return tr;
+  }
+
+  const pinnedLen = slice.pinnedEntries.length;
+  for (let i = 0; i < pinnedLen; i += 1) {
+    const entry = slice.pinnedEntries[i];
+    tr.appendChild(buildCellElement(entry, i, rowData[entry.index], globalRowIdx, selectionBounds));
+  }
+  if (slice.leftSpacerW > 0) {
+    tr.appendChild(el("td", { className: "virtual-col-spacer", "aria-hidden": "true" }));
+  }
+  for (let i = 0; i < slice.windowEntries.length; i += 1) {
+    const entry = slice.windowEntries[i];
+    const absColIdx = pinnedLen + slice.colStart + i;
+    tr.appendChild(buildCellElement(entry, absColIdx, rowData[entry.index], globalRowIdx, selectionBounds));
+  }
+  if (slice.rightSpacerW > 0) {
+    tr.appendChild(el("td", { className: "virtual-col-spacer", "aria-hidden": "true" }));
+  }
   return tr;
 }
 
-function renderVirtualBody(visibleEntries) {
+function getSliceDomColSpan(slice) {
+  if (!slice.isHVirtual) {
+    return slice.windowEntries.length;
+  }
+  return (
+    slice.pinnedEntries.length +
+    (slice.leftSpacerW > 0 ? 1 : 0) +
+    slice.windowEntries.length +
+    (slice.rightSpacerW > 0 ? 1 : 0)
+  );
+}
+
+function renderVirtualBody(slice) {
   const tableBody = byId("table-body");
   const scroll = byId("table-scroll");
   if (!tableBody) {
@@ -1157,11 +1515,12 @@ function renderVirtualBody(visibleEntries) {
   // tbody and clamps scroll.scrollTop back to 0.
   const scrollTop = scroll ? scroll.scrollTop : 0;
   const viewH = scroll && scroll.clientHeight > 0 ? scroll.clientHeight : 520;
+  const colSpan = Math.max(1, getSliceDomColSpan(slice));
 
   const totalFiltered = state.filteredRows;
   if (totalFiltered === 0) {
     const td = el("td", {
-      colSpan: visibleEntries.length,
+      colSpan,
       className: "table-empty-cell",
       text:
         state.totalRows === 0
@@ -1189,7 +1548,7 @@ function renderVirtualBody(visibleEntries) {
     fragment.appendChild(
       el("tr", { className: "virtual-spacer-row", "aria-hidden": "true" }, [
         el("td", {
-          colSpan: visibleEntries.length,
+          colSpan,
           style: { height: `${topHeight}px`, padding: "0", border: "0" },
         }),
       ])
@@ -1204,7 +1563,9 @@ function renderVirtualBody(visibleEntries) {
     const chunk = virtualChunks.get(chunkIdx);
     const rowData = chunk ? chunk[r % VIRTUAL_CHUNK_SIZE] : null;
     if (rowData) {
-      fragment.appendChild(buildDataRowElement(rowData, r, visibleEntries, selectionBounds));
+      const idxChunk = virtualRowIndicesChunks.get(chunkIdx);
+      const canonicalIdx = idxChunk ? idxChunk[r % VIRTUAL_CHUNK_SIZE] : null;
+      fragment.appendChild(buildDataRowElement(rowData, r, slice, selectionBounds, canonicalIdx));
     } else {
       missingChunkIndices.add(chunkIdx);
       const placeholderRow = el("tr", {
@@ -1213,7 +1574,7 @@ function renderVirtualBody(visibleEntries) {
       });
       placeholderRow.appendChild(
         el("td", {
-          colSpan: visibleEntries.length,
+          colSpan,
           className: "cell-loading",
           text: "Loading rows...",
         })
@@ -1226,7 +1587,7 @@ function renderVirtualBody(visibleEntries) {
     fragment.appendChild(
       el("tr", { className: "virtual-spacer-row", "aria-hidden": "true" }, [
         el("td", {
-          colSpan: visibleEntries.length,
+          colSpan,
           style: { height: `${bottomHeight}px`, padding: "0", border: "0" },
         }),
       ])
@@ -1236,6 +1597,7 @@ function renderVirtualBody(visibleEntries) {
   tableBody.replaceChildren(fragment);
   applyPinnedOffsets();
   updatePaginationControls();
+  emit("table-rendered", null);
 
   for (const chunkIdx of missingChunkIndices) {
     if (!pendingChunks.has(chunkIdx)) {
@@ -1244,7 +1606,7 @@ function renderVirtualBody(visibleEntries) {
   }
 }
 
-export function renderTable() {
+export function renderTable(force = true) {
   const tableHead = byId("table-head");
   const tableBody = byId("table-body");
   if (!tableHead || !tableBody) {
@@ -1253,6 +1615,8 @@ export function renderTable() {
 
   const visibleEntries = getOrderedVisibleEntries();
   if (visibleEntries.length === 0) {
+    lastRenderWindowKey = "";
+    lastHeaderSignature = "";
     clearChildren(tableHead);
     clearChildren(tableBody);
     const td = el("td", {
@@ -1263,37 +1627,92 @@ export function renderTable() {
     return;
   }
 
-  renderTableHeader(visibleEntries);
+  const slice = computeHorizontalColumnSlice(visibleEntries);
+  const scroll = byId("table-scroll");
+  const scrollTop = scroll ? scroll.scrollTop : 0;
+  const viewH = scroll && scroll.clientHeight > 0 ? scroll.clientHeight : 520;
+
+  let firstRow = 0;
+  let endRow = state.lastRows.length;
+  if (state.virtualMode) {
+    firstRow = Math.max(0, Math.floor(scrollTop / VIRTUAL_ROW_HEIGHT) - VIRTUAL_OVERSCAN);
+    const visibleCount = Math.min(
+      VIRTUAL_MAX_DOM_ROWS,
+      Math.ceil(viewH / VIRTUAL_ROW_HEIGHT) + VIRTUAL_OVERSCAN * 2
+    );
+    endRow = Math.min(state.filteredRows, firstRow + visibleCount);
+  } else if (slice.isHVirtual && state.lastRows.length > 28) {
+    // Vertical row windowing inside paginated wide tables (keeps 500-col DOM <= 1,200 elements!)
+    firstRow = Math.max(0, Math.floor(scrollTop / VIRTUAL_ROW_HEIGHT) - 6);
+    const visibleCount = Math.min(34, Math.ceil(viewH / VIRTUAL_ROW_HEIGHT) + 12);
+    endRow = Math.min(state.lastRows.length, firstRow + visibleCount);
+  }
+
+  const windowKey = `${firstRow}:${endRow}:${slice.colStart}:${slice.colEnd}:${state.page}:${state.filteredRows}:${visibleEntries.length}:${slice.pinnedEntries.length}:${state.selectedColumn || ""}:${state.virtualMode}:${state.lastRows.length}`;
+  if (!force && windowKey === lastRenderWindowKey) {
+    return;
+  }
+  lastRenderWindowKey = windowKey;
+
+  renderTableHeader(slice);
 
   if (state.virtualMode) {
-    renderVirtualBody(visibleEntries);
+    renderVirtualBody(slice);
     return;
   }
 
-  clearChildren(tableBody);
-
+  const colSpan = Math.max(1, getSliceDomColSpan(slice));
   if (state.lastRows.length === 0) {
     const td = el("td", {
-      colSpan: visibleEntries.length,
+      colSpan,
       className: "table-empty-cell",
       text:
         state.totalRows === 0
           ? "Dataset contains 0 rows."
           : "No rows match the active filters.",
     });
-    tableBody.appendChild(el("tr", {}, [td]));
+    tableBody.replaceChildren(el("tr", {}, [td]));
     return;
   }
 
   const fragment = document.createDocumentFragment();
   const selectionBounds = getNormalizedSelectionBounds();
-  for (let i = 0; i < state.lastRows.length; i += 1) {
+  if (slice.isHVirtual && firstRow > 0) {
     fragment.appendChild(
-      buildDataRowElement(state.lastRows[i], i, visibleEntries, selectionBounds)
+      el("tr", { className: "virtual-spacer-row", "aria-hidden": "true" }, [
+        el("td", {
+          colSpan,
+          style: { height: `${firstRow * VIRTUAL_ROW_HEIGHT}px`, padding: "0", border: "0" },
+        }),
+      ])
     );
   }
-  tableBody.appendChild(fragment);
+  for (let i = firstRow; i < endRow; i += 1) {
+    const canonicalIdx =
+      Array.isArray(state.lastRowIndices) && i < state.lastRowIndices.length
+        ? state.lastRowIndices[i]
+        : null;
+    fragment.appendChild(
+      buildDataRowElement(state.lastRows[i], i, slice, selectionBounds, canonicalIdx)
+    );
+  }
+  if (slice.isHVirtual && endRow < state.lastRows.length) {
+    fragment.appendChild(
+      el("tr", { className: "virtual-spacer-row", "aria-hidden": "true" }, [
+        el("td", {
+          colSpan,
+          style: {
+            height: `${(state.lastRows.length - endRow) * VIRTUAL_ROW_HEIGHT}px`,
+            padding: "0",
+            border: "0",
+          },
+        }),
+      ])
+    );
+  }
+  tableBody.replaceChildren(fragment);
   applyPinnedOffsets();
+  emit("table-rendered", null);
 }
 
 async function fetchVirtualChunk(chunkIndex) {
@@ -1333,6 +1752,7 @@ async function fetchVirtualChunk(chunkIndex) {
 
     if (virtualFilterSignature !== sig) {
       virtualChunks.clear();
+      virtualRowIndicesChunks.clear();
       virtualFilterSignature = sig;
     }
 
@@ -1340,18 +1760,23 @@ async function fetchVirtualChunk(chunkIndex) {
     state.filteredRows = data.filtered_rows;
     state.totalRows = data.total_rows;
     const rows = Array.isArray(data.rows) ? data.rows : [];
+    const rowIndices = Array.isArray(data.row_indices) ? data.row_indices : [];
     virtualChunks.set(chunkIndex, rows);
+    virtualRowIndicesChunks.set(chunkIndex, rowIndices);
     if (chunkIndex === 0) {
       state.lastRows = rows;
+      state.lastRowIndices = rowIndices;
     }
 
     updateRowBadge();
     if (chunkIndex === 0) {
-      renderTable();
+      lastRenderWindowKey = "";
+      renderTable(true);
     } else {
       const visibleEntries = getOrderedVisibleEntries();
       if (visibleEntries.length > 0) {
-        renderVirtualBody(visibleEntries);
+        const slice = computeHorizontalColumnSlice(visibleEntries);
+        renderVirtualBody(slice);
       }
     }
   } catch (err) {
@@ -1372,55 +1797,71 @@ export async function fetchTablePage() {
   }
 
   clearCellSelection();
-  setTableLoading(true);
 
   if (state.virtualMode) {
+    setTableLoading(true);
     resetVirtualCache();
     await fetchVirtualChunk(0);
     return;
   }
 
-  try {
-    const result = await fetchJson(
-      "/api/query",
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          dataset_id: state.datasetId,
-          filter_state: buildValidFilterState(),
-          page: state.page,
-          page_size: state.pageSize,
-        }),
-      },
-      "query"
-    );
+  const queryOptions = {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      dataset_id: state.datasetId,
+      filter_state: buildValidFilterState(),
+      page: state.page,
+      page_size: state.pageSize,
+    }),
+  };
 
-    if (result.aborted || !result.data) {
-      return;
-    }
-
-    const data = result.data;
+  const applyQueryPageData = (data) => {
     clearError();
-
-    state.lastQueryColumns = Array.isArray(data.columns) ? data.columns : [];
+    state.lastQueryColumns = Array.isArray(data.columns) ? data.columns.slice() : [];
     state.filteredRows = data.filtered_rows;
     state.totalRows = data.total_rows;
     state.page = data.page;
     state.pageSize = data.page_size;
     state.totalPages = data.total_pages;
-    state.lastRows = Array.isArray(data.rows) ? data.rows : [];
+    state.lastRows = Array.isArray(data.rows) ? data.rows.slice() : [];
+    state.lastRowIndices = Array.isArray(data.row_indices) ? data.row_indices.slice() : [];
 
     if (data.total_pages > 0 && state.page > data.total_pages) {
       state.page = data.total_pages;
-      await fetchTablePage();
-      return;
+      return false;
     }
 
     updateRowBadge();
     updatePaginationControls();
     renderSortPillBar();
     renderTable();
+    return true;
+  };
+
+  // Synchronous client LRU cache hit: render immediately inside the same UI frame (<= 50 ms target)
+  const syncHit = consumeCachedJsonResponseSync("/api/query", queryOptions, "query");
+  if (syncHit.hit && syncHit.data) {
+    setTableLoading(false);
+    if (!applyQueryPageData(syncHit.data)) {
+      await fetchTablePage();
+    }
+    return;
+  }
+
+  setTableLoading(true);
+
+  try {
+    const result = await fetchJson("/api/query", queryOptions, "query");
+
+    if (result.aborted || !result.data) {
+      return;
+    }
+
+    if (!applyQueryPageData(result.data)) {
+      await fetchTablePage();
+      return;
+    }
   } catch (err) {
     if (!(err instanceof ApiError && err.handled)) {
       showError(err && err.message ? err.message : "Failed to query table rows.");
@@ -1444,8 +1885,22 @@ export function renderInspectorColumnSelector() {
     sel.hidden = true;
     return;
   }
-  for (const col of state.columns) {
-    sel.appendChild(
+  // Lazy-populate only when sidebar is open (avoids 500 hidden <option> nodes when panels closed)
+  const sidebar = byId("sidebar");
+  if (sidebar && sidebar.classList.contains("collapsed")) {
+    sel.hidden = true;
+    return;
+  }
+  const colsToRender = state.columns.slice(0, 120);
+  if (state.selectedColumn && !colsToRender.some((c) => c.name === state.selectedColumn)) {
+    const match = state.columnMap.get(state.selectedColumn);
+    if (match) {
+      colsToRender.unshift(match);
+    }
+  }
+  const frag = document.createDocumentFragment();
+  for (const col of colsToRender) {
+    frag.appendChild(
       el("option", {
         value: col.name,
         text: col.name,
@@ -1453,6 +1908,7 @@ export function renderInspectorColumnSelector() {
       })
     );
   }
+  sel.appendChild(frag);
   sel.hidden = false;
 }
 
@@ -1461,11 +1917,14 @@ export function selectColumnForInspector(colName) {
     return;
   }
   state.selectedColumn = colName;
+  emit("open-side-panel", { panel: "inspector", skipInspectorFetch: true });
+  renderInspectorColumnSelector();
   const sel = byId("inspector-col-select");
   if (sel) {
     sel.value = colName;
   }
-  renderTable();
+  lastRenderWindowKey = "";
+  renderTable(true);
   fetchColumnStats();
 }
 
@@ -1656,8 +2115,61 @@ export function bindTableEvents() {
       const willOpen = colsPopover.hidden;
       colsPopover.hidden = !willOpen;
       btnColsToggle.setAttribute("aria-expanded", String(willOpen));
+      if (willOpen) {
+        renderColumnsChecklist();
+      } else if (state.columns.length > 60) {
+        clearChildren(byId("columns-checklist"));
+      }
     });
   }
+
+  const colsSearchInput = byId("columns-search-input");
+  if (colsSearchInput) {
+    colsSearchInput.addEventListener("input", () => {
+      checklistSearchQuery = colsSearchInput.value || "";
+      renderColumnsChecklist();
+    });
+  }
+
+  // Table toolbar ⋯ overflow menu (V3-07)
+  const btnTableMore = byId("btn-table-more");
+  const tableMoreMenu = byId("table-more-menu");
+  const closeTableMore = () => {
+    if (tableMoreMenu) tableMoreMenu.hidden = true;
+    if (btnTableMore) btnTableMore.setAttribute("aria-expanded", "false");
+  };
+  if (btnTableMore && tableMoreMenu) {
+    btnTableMore.addEventListener("click", (evt) => {
+      evt.stopPropagation();
+      const willOpen = tableMoreMenu.hidden;
+      closeColumnsPopover();
+      closeColumnContextMenu();
+      tableMoreMenu.hidden = !willOpen;
+      btnTableMore.setAttribute("aria-expanded", String(willOpen));
+    });
+  }
+  byId("btn-table-open-filters")?.addEventListener("click", () => {
+    closeTableMore();
+    emit("open-side-panel", "filters");
+  });
+  byId("btn-table-open-transforms")?.addEventListener("click", () => {
+    closeTableMore();
+    emit("open-side-panel", "transforms");
+  });
+  byId("btn-table-reset-widths")?.addEventListener("click", () => {
+    closeTableMore();
+    state.columnWidths.clear();
+    lastRenderWindowKey = "";
+    renderTable(true);
+    showToast("Reset all column widths.", { duration: 2200 });
+  });
+  byId("btn-table-clear-pins")?.addEventListener("click", () => {
+    closeTableMore();
+    state.pinnedColumns.clear();
+    lastRenderWindowKey = "";
+    renderTable(true);
+    showToast("Unpinned all columns.", { duration: 2200 });
+  });
 
   if (btnColsShowAll) {
     btnColsShowAll.addEventListener("click", () => {
@@ -1687,6 +2199,22 @@ export function bindTableEvents() {
     const wrap = byId("columns-popover-wrap");
     if (colsPopover && !colsPopover.hidden && wrap && !wrap.contains(evt.target)) {
       closeColumnsPopover();
+    }
+    const moreWrap = byId("table-more-wrap");
+    if (tableMoreMenu && !tableMoreMenu.hidden && moreWrap && !moreWrap.contains(evt.target)) {
+      closeTableMore();
+    }
+    const colMenu = byId("col-context-menu");
+    if (colMenu && !colMenu.hidden && !colMenu.contains(evt.target)) {
+      closeColumnContextMenu();
+    }
+  });
+
+  document.addEventListener("keydown", (evt) => {
+    if (evt.key === "Escape") {
+      closeColumnsPopover();
+      closeTableMore();
+      closeColumnContextMenu();
     }
   });
 
@@ -1749,11 +2277,43 @@ export function bindTableEvents() {
     virtualToggle.addEventListener("change", () => setVirtualMode(virtualToggle.checked));
   }
 
-  // Virtual scroll listener (RAF-throttled)
+  // Single delegated cell selection click listener on #table-body (eliminates 25,000 closures on wide tables)
+  const tableBodyEl = byId("table-body");
+  if (tableBodyEl) {
+    tableBodyEl.addEventListener("click", (evt) => {
+      const td = evt.target instanceof Element ? evt.target.closest("td[data-col-idx]") : null;
+      if (!td) {
+        return;
+      }
+      const tr = td.closest("tr[data-row-idx]");
+      if (!tr) {
+        return;
+      }
+      const globalRowIdx = Number(tr.dataset.rowIdx);
+      const cIdx = Number(td.dataset.colIdx);
+      if (!Number.isFinite(globalRowIdx) || !Number.isFinite(cIdx)) {
+        return;
+      }
+      if (evt.shiftKey && selectionAnchor) {
+        selectionEnd = { rowIdx: globalRowIdx, colIdx: cIdx };
+      } else {
+        selectionAnchor = { rowIdx: globalRowIdx, colIdx: cIdx };
+        selectionEnd = { rowIdx: globalRowIdx, colIdx: cIdx };
+      }
+      paintCellSelection();
+    });
+  }
+
+  // 2D Virtual scroll listener (RAF-throttled for both vertical and horizontal virtualization)
   const tableScroll = byId("table-scroll");
   if (tableScroll) {
     tableScroll.addEventListener("scroll", () => {
-      if (!state.virtualMode || !state.datasetId) {
+      if (!state.datasetId) {
+        return;
+      }
+      const needsVirtualScroll =
+        state.virtualMode || state.columns.length - state.hiddenColumns.size > H_VIRTUAL_COL_THRESHOLD;
+      if (!needsVirtualScroll) {
         return;
       }
       if (virtualRafId !== null) {
@@ -1761,12 +2321,9 @@ export function bindTableEvents() {
       }
       virtualRafId = window.requestAnimationFrame(() => {
         virtualRafId = null;
-        const visibleEntries = getOrderedVisibleEntries();
-        if (visibleEntries.length > 0) {
-          renderVirtualBody(visibleEntries);
-        }
+        renderTable(false);
       });
-    });
+    }, { passive: true });
 
     // Keyboard Ctrl/Cmd+C inside table copies cell selection / visible rows as TSV
     tableScroll.addEventListener("keydown", (evt) => {
@@ -1856,8 +2413,13 @@ export function bindTableEvents() {
 
   // Sync on dataset load
   on("dataset-loaded", () => {
+    lastHeaderSignature = "";
     resetVirtualCache();
     clearCellSelection();
+    checklistSearchQuery = "";
+    if (colsSearchInput) {
+      colsSearchInput.value = "";
+    }
     if (globalSearchInput) {
       globalSearchInput.value = state.globalSearch || "";
     }
@@ -1866,5 +2428,9 @@ export function bindTableEvents() {
     renderColumnsChecklist();
     renderInspectorColumnSelector();
     renderSortPillBar();
+  });
+
+  on("sidebar-opened", () => {
+    renderInspectorColumnSelector();
   });
 }

@@ -25,6 +25,14 @@ import {
   state,
 } from "./state.js";
 import { updateFilenameBadge, updateRowBadge } from "./table.js";
+import {
+  clearHistory,
+  pushHistoryEntry,
+  redoUniversal,
+  registerTransformHistoryHandlers,
+  undoUniversal,
+  updateUniversalUndoRedoButtons,
+} from "./history.js";
 
 const AST_QUICK_CHIPS = [
   { label: "log2(x+1)", snippet: "log2(col + 1)" },
@@ -44,6 +52,27 @@ let clusterState = {
   canonicalOverrides: new Map(),
 };
 let transformEventsBound = false;
+let transformRenderPending = false;
+
+function isTransformUiVisible() {
+  const sidebar = byId("sidebar");
+  return Boolean(sidebar && !sidebar.classList.contains("collapsed"));
+}
+
+function updateRailStepsBadge() {
+  const badge = byId("rail-steps-badge");
+  if (!badge) {
+    return;
+  }
+  const activeCount = state.stepCursor || 0;
+  if (!state.datasetId || activeCount <= 0) {
+    badge.hidden = true;
+    badge.textContent = "";
+  } else {
+    badge.textContent = String(activeCount);
+    badge.hidden = false;
+  }
+}
 
 function getNumericColumns() {
   return (state.columns || []).filter((c) => c.type === "numeric").map((c) => c.name);
@@ -57,16 +86,10 @@ function getAllColumns() {
   return (state.columns || []).map((c) => c.name);
 }
 
-/** Update toolbar Undo/Redo button states from central state. */
+/** Update toolbar Undo/Redo button states from unified history + transform state. */
 export function updateUndoRedoButtons() {
-  const btnUndo = byId("btn-undo");
-  const btnRedo = byId("btn-redo");
-  if (btnUndo) {
-    btnUndo.disabled = !state.datasetId || !state.canUndo;
-  }
-  if (btnRedo) {
-    btnRedo.disabled = !state.datasetId || !state.canRedo;
-  }
+  updateUniversalUndoRedoButtons();
+  updateRailStepsBadge();
 }
 
 /** Synchronize a transform API response ({ dataset, history, step_cursor, can_undo, can_redo, warnings }). */
@@ -154,7 +177,18 @@ export async function applyTransformStep(op, params, label = "") {
     if (res.aborted || !res.data) {
       return null;
     }
-    syncTransformMutation(res.data, `Applied transform: ${label || op}.`);
+    const stepLabel = label || op;
+    syncTransformMutation(res.data, `Applied transform: ${stepLabel}.`);
+    pushHistoryEntry({
+      domain: "transform",
+      label: stepLabel,
+      undo: async () => {
+        await undoTransform();
+      },
+      redo: async () => {
+        await redoTransform();
+      },
+    });
     return res.data;
   } catch (err) {
     if (!err.handled) {
@@ -226,6 +260,7 @@ export async function deleteTransformStep(stepIndex) {
     if (res.aborted || !res.data) {
       return null;
     }
+    clearHistory(["transform"]);
     syncTransformMutation(res.data, `Removed step #${stepIndex + 1}.`);
     return res.data;
   } catch (err) {
@@ -254,6 +289,7 @@ export async function rollbackToStep(cursor) {
     if (res.aborted || !res.data) {
       return null;
     }
+    clearHistory(["transform"]);
     syncTransformMutation(
       res.data,
       cursor === 0 ? "Rolled back to original raw data." : `Rolled back to step #${cursor}.`
@@ -319,6 +355,7 @@ export async function applyTransformRecipeFile(file) {
     if (res.aborted || !res.data) {
       return;
     }
+    clearHistory(["transform"]);
     syncTransformMutation(res.data, "Applied JSON transform recipe.");
   } catch (err) {
     if (!err.handled) {
@@ -462,6 +499,7 @@ function buildBiotechPresetsForm() {
       el("option", { value: "log2p1", text: "log2(x + 1) Transform" }),
       el("option", { value: "neg_log10", text: "-log10(p) Transform" }),
       el("option", { value: "zscore", text: "Z-Score Standardization" }),
+      el("option", { value: "arcsinh", text: "Arcsinh (Cytometry, cofactor)" }),
     ]
   );
   const colSel = el(
@@ -494,10 +532,23 @@ function buildBiotechPresetsForm() {
     el("span", { text: "Within Group (optional)" }),
     grpSel,
   ]);
+  const cofactorInput = el("input", {
+    type: "number",
+    id: "transform-preset-cofactor",
+    className: "text-input",
+    value: "5",
+    min: "0.001",
+    step: "0.5",
+  });
+  const cofactorField = el("label", { className: "form-field", hidden: true }, [
+    el("span", { text: "Arcsinh Cofactor (CyTOF: 5, Flow: 150)" }),
+    cofactorInput,
+  ]);
 
   const syncVisibility = () => {
     floorField.hidden = presetSel.value !== "neg_log10";
     grpField.hidden = presetSel.value !== "zscore";
+    cofactorField.hidden = presetSel.value !== "arcsinh";
   };
   presetSel.addEventListener("change", syncVisibility);
   syncVisibility();
@@ -519,6 +570,10 @@ function buildBiotechPresetsForm() {
       if (preset === "zscore" && grpSel.value) {
         params.group_by = grpSel.value;
       }
+      if (preset === "arcsinh") {
+        const cf = Number(cofactorInput.value);
+        params.cofactor = Number.isFinite(cf) && cf > 0 ? cf : 5.0;
+      }
       applyTransformStep("biotech_preset", params, `Preset ${preset} (${colSel.value})`);
     },
   });
@@ -529,6 +584,7 @@ function buildBiotechPresetsForm() {
     el("label", { className: "form-field" }, [el("span", { text: "Output Column" }), newColInput]),
     floorField,
     grpField,
+    cofactorField,
     applyBtn,
   ]);
 }
@@ -954,6 +1010,28 @@ export function renderTransformPanel() {
   } else {
     container.appendChild(buildClusterForm());
   }
+
+  // v3 Reshape & Token Extraction quick launchers (V3-34, V3-37)
+  container.appendChild(
+    el("div", { className: "recipe-actions-row wf-transform-quick-row" }, [
+      el("button", {
+        type: "button",
+        id: "btn-open-unpivot",
+        className: "btn btn-secondary btn-xs",
+        text: "Unpivot / Plate Grid\u2026",
+        title: "Melt wide table or 96/384-well plate grid to tidy long format",
+        onClick: () => emit("open-unpivot-modal", { mode: "unpivot" }),
+      }),
+      el("button", {
+        type: "button",
+        id: "btn-open-extract-tokens",
+        className: "btn btn-secondary btn-xs",
+        text: "Extract Tokens\u2026",
+        title: "Split sample names / filenames into metadata columns",
+        onClick: () => emit("open-extract-tokens-modal", null),
+      }),
+    ])
+  );
 }
 
 /** Render the ordered Step History timeline inside #step-history-list (B07). */
@@ -1003,6 +1081,13 @@ export function renderStepHistory() {
           el("span", { className: "step-delta", text: metaText }),
         ]),
         el("div", { className: "step-item-actions" }, [
+          el("button", {
+            type: "button",
+            className: "link-btn",
+            title: "Inspect before/after step diff & retention audit",
+            text: "Diff",
+            onClick: () => emit("open-step-diff-modal", { stepIndex: step.index }),
+          }),
           !isCurrent
             ? el("button", {
                 type: "button",
@@ -1032,13 +1117,18 @@ export function bindTransformEvents() {
   }
   transformEventsBound = true;
 
+  registerTransformHistoryHandlers({
+    undo: undoTransform,
+    redo: redoTransform,
+  });
+
   const btnUndo = byId("btn-undo");
   if (btnUndo) {
-    btnUndo.addEventListener("click", () => undoTransform());
+    btnUndo.addEventListener("click", () => undoUniversal());
   }
   const btnRedo = byId("btn-redo");
   if (btnRedo) {
-    btnRedo.addEventListener("click", () => redoTransform());
+    btnRedo.addEventListener("click", () => redoUniversal());
   }
   const btnExportRecipe = byId("btn-export-recipe");
   if (btnExportRecipe) {
@@ -1060,14 +1150,41 @@ export function bindTransformEvents() {
     });
   }
 
+  const drawer = byId("transform-drawer");
+  if (drawer) {
+    drawer.addEventListener("toggle", () => {
+      if (drawer.open && transformRenderPending) {
+        transformRenderPending = false;
+        renderTransformPanel();
+        renderStepHistory();
+      }
+    });
+  }
+
+  on("sidebar-opened", () => {
+    if (transformRenderPending) {
+      transformRenderPending = false;
+      renderTransformPanel();
+      renderStepHistory();
+    }
+  });
+
   on("dataset-loaded", () => {
     clusterState.clusters = [];
-    renderTransformPanel();
+    if (isTransformUiVisible()) {
+      transformRenderPending = false;
+      renderTransformPanel();
+    } else {
+      transformRenderPending = true;
+      clearChildren(byId("transform-builder-content"));
+    }
     refreshStepHistory();
   });
 
   on("dataset-cleared", () => {
     clusterState.clusters = [];
+    transformRenderPending = false;
+    clearHistory();
     renderTransformPanel();
     renderStepHistory();
     updateUndoRedoButtons();

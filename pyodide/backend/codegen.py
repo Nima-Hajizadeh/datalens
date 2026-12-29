@@ -264,6 +264,14 @@ def _render_filter_search_sort_lines(
 
     lines.append("")
 
+    row_indices = getattr(filter_state, "row_indices", None)
+    if row_indices is not None:
+        clean_ids = [int(i) for i in row_indices]
+        lines.append(f"# Exact irregular-lasso row_indices filter ({len(clean_ids):,} selected row(s))")
+        lines.append(f"LASSO_ROW_INDICES = {clean_ids!r}")
+        lines.append("df_filtered = df_filtered.loc[df_filtered.index.isin(set(LASSO_ROW_INDICES))].copy()")
+        lines.append("")
+
     if filter_state.sort:
         by_cols = [spec.column for spec in filter_state.sort]
         asc_flags = [spec.dir == "asc" for spec in filter_state.sort]
@@ -952,6 +960,62 @@ def _render_plot_snippet(plot_spec: Mapping[str, Any]) -> str:
                         "    fig.add_trace(go.Scatter(x=_vx, y=_vy, mode='markers', name='Features'))",
                     ]
                 )
+            elif chart_type == "scatter" and (
+                (isinstance(params.get("size"), str) and params.get("size"))
+                or (isinstance(params.get("shape"), str) and params.get("shape"))
+            ):
+                size_col = params.get("size") if isinstance(params.get("size"), str) and params.get("size") else None
+                shape_col = params.get("shape") if isinstance(params.get("shape"), str) and params.get("shape") else None
+                lines.extend(
+                    [
+                        f"    _sx = pd.to_numeric(df_filtered[{x_col!r}], errors='coerce')",
+                        f"    _sy = pd.to_numeric(df_filtered[{y_col!r}], errors='coerce')",
+                        "    _svalid = _sx.notna() & _sy.notna()",
+                        "    _sdf = df_filtered.loc[_svalid].copy()",
+                    ]
+                )
+                if size_col is not None:
+                    lines.extend(
+                        [
+                            f"    _sraw = pd.to_numeric(_sdf[{size_col!r}], errors='coerce').to_numpy(dtype=float)",
+                            "    _sfin = np.isfinite(_sraw)",
+                            "    if np.any(_sfin):",
+                            "        _smin, _smax = float(np.min(_sraw[_sfin])), float(np.max(_sraw[_sfin]))",
+                            "        _sspan = _smax - _smin",
+                            "        if np.isfinite(_sspan) and _sspan > 0.0:",
+                            "            _msize = np.where(_sfin, 5.0 + ((_sraw - _smin) / _sspan) * 17.0, 6.0)",
+                            "        else:",
+                            "            _msize = np.full(len(_sraw), 11.0)",
+                            "    else:",
+                            "        _msize = np.full(len(_sraw), 6.0)",
+                        ]
+                    )
+                else:
+                    lines.append("    _msize = None")
+                if shape_col is not None:
+                    lines.extend(
+                        [
+                            "    _MARKER_SYMBOLS = ['circle', 'square', 'diamond', 'triangle-up', 'cross', 'x', 'star', 'hexagon', 'pentagon', 'triangle-down']",
+                            f"    _sgrp = _sdf[{shape_col!r}].fillna('(Missing)').astype(str)",
+                            "    _top_shapes = list(_sgrp.value_counts().index[:10])",
+                            "    _sgrp = _sgrp.where(_sgrp.isin(_top_shapes), 'Other')",
+                            "    _ordered_shapes = _top_shapes + (['Other'] if 'Other' in set(_sgrp) and 'Other' not in _top_shapes else [])",
+                            "    for _i, _sh in enumerate(_ordered_shapes):",
+                            "        _m = (_sgrp == _sh).to_numpy()",
+                            "        _sym = 'circle-open' if _sh == 'Other' else _MARKER_SYMBOLS[_i % len(_MARKER_SYMBOLS)]",
+                            "        _mk = {'symbol': _sym}",
+                            "        if _msize is not None:",
+                            "            _mk['size'] = np.round(_msize[_m], 2).tolist()",
+                            f"        fig.add_trace(go.Scatter(x=_sdf.loc[_m, {x_col!r}], y=_sdf.loc[_m, {y_col!r}], mode='markers', name=_sh, marker=_mk))",
+                        ]
+                    )
+                else:
+                    lines.extend(
+                        [
+                            "    _mk = {'size': np.round(_msize, 2).tolist()} if _msize is not None else {}",
+                            f"    fig.add_trace(go.Scatter(x=_sdf[{x_col!r}], y=_sdf[{y_col!r}], mode='markers', marker=_mk))",
+                        ]
+                    )
             else:
                 lines.append(
                     f"    fig.add_trace(go.Scatter(x=df_filtered[{x_col!r}], y=df_filtered[{y_col!r}], mode={mode!r}))"
@@ -1002,6 +1066,7 @@ def build_v2_pipeline_sections(
     *,
     stats_spec: Optional[Mapping[str, Any]] = None,
     plot_spec: Optional[Mapping[str, Any]] = None,
+    bio_spec: Optional[Mapping[str, Any]] = None,
     store: Optional[DatasetStore] = None,
 ) -> list[dict[str, str]]:
     """Build ordered reproducible pipeline sections shared by .py script and .ipynb export."""
@@ -1026,22 +1091,47 @@ def build_v2_pipeline_sections(
             stored.original_df.copy(deep=False),
             type_overrides=orig_ov or None,
         )
-        load_lines, load_imps = _render_load_single_source(
-            target_var="df",
-            filename=stored.filename,
-            source_format=stored.source_format,
-            encoding=stored.encoding,
-            delimiter=stored.delimiter,
-            sheet_name=stored.sheet_name,
-            numeric_columns=orig_nums,
-            type_overrides=orig_ov,
-            need_str_helper=need_str_helper,
-        )
-        extra_imports.update(load_imps)
+        stored_skip = int(getattr(stored, "skip_rows", 0) or 0)
+        stored_anchor = getattr(stored, "header_anchor", None)
+        if stored_skip > 0 or stored_anchor:
+            from backend.workflow_router_specs import render_v3_ingest_header_skip_lines
+
+            if stored.source_format.endswith(".gz"):
+                extra_imports.add("gzip")
+            load_lines = render_v3_ingest_header_skip_lines(
+                stored.filename,
+                stored.source_format,
+                stored.encoding,
+                stored.delimiter,
+                skip_rows=stored_skip,
+                header_anchor=stored_anchor,
+                sheet_name=stored.sheet_name,
+                target_var="df",
+            )
+            if orig_nums:
+                load_lines.append(f"for _col in {list(orig_nums)!r}:")
+                load_lines.append("    if _col in df.columns:")
+                load_lines.append("        df[_col] = pd.to_numeric(df[_col], errors='coerce')")
+        else:
+            load_lines, load_imps = _render_load_single_source(
+                target_var="df",
+                filename=stored.filename,
+                source_format=stored.source_format,
+                encoding=stored.encoding,
+                delimiter=stored.delimiter,
+                sheet_name=stored.sheet_name,
+                numeric_columns=orig_nums,
+                type_overrides=orig_ov,
+                need_str_helper=need_str_helper,
+            )
+            extra_imports.update(load_imps)
 
     # 2. Non-destructive transforms section (track schema step-by-step for exact parity)
     transform_lines: list[str] = []
     if active_steps:
+        from backend.transforms import render_v3_transform_step_code
+
+        _v3_ops = frozenset({"unpivot", "unpivot_plate_grid", "extract_tokens", "tag_selection"})
         base_ov = {
             k: v
             for k, v in stored.type_overrides.items()
@@ -1053,9 +1143,16 @@ def build_v2_pipeline_sections(
         )
         cur_explicit = dict(base_ov)
         for idx, step in enumerate(active_steps, start=1):
-            step_code, step_imps = _render_transform_step_code(
-                idx, step, cur_df, cur_types, need_str_helper
-            )
+            if step.op in _v3_ops or (
+                step.op == "biotech_preset" and str(step.params.get("preset", "")) == "arcsinh"
+            ):
+                step_code, step_imps = render_v3_transform_step_code(
+                    idx, step, cur_df, cur_types, need_str_helper
+                )
+            else:
+                step_code, step_imps = _render_transform_step_code(
+                    idx, step, cur_df, cur_types, need_str_helper
+                )
             extra_imports.update(step_imps)
             transform_lines.extend(step_code)
             transform_lines.append("")
@@ -1084,18 +1181,29 @@ def build_v2_pipeline_sections(
             raise ValueError("plot_spec must be a mapping containing 'chart_type' and 'params'.")
         plot_code = _render_plot_snippet(plot_spec)
 
+    # 6. Optional v3 Scientific Analysis snippet (bio / survival / regression / ML / GSEA)
+    bio_code: Optional[str] = None
+    if bio_spec is not None:
+        if not isinstance(bio_spec, Mapping) or "analysis_type" not in bio_spec:
+            raise ValueError("bio_spec must be a mapping containing 'analysis_type' and 'params'.")
+        from backend.bio.router_specs import generate_bio_python_snippet
+
+        bio_code = generate_bio_python_snippet(
+            str(bio_spec["analysis_type"]),
+            bio_spec.get("params") or {},
+        )
+
     # Build Setup & Imports section last so we know exact helper/import requirements
     setup_lines: list[str] = [
         f"# Reproducible DataLens v2 analysis script for {stored.filename!r}",
         "import numpy as np",
         "import pandas as pd",
     ]
-    if "gzip" in extra_imports:
-        setup_lines.append("import gzip")
-    if "json" in extra_imports:
-        setup_lines.append("import json")
-    if "scipy.stats" in extra_imports:
-        setup_lines.append("from scipy import stats")
+    for imp in sorted(extra_imports):
+        if imp == "scipy.stats":
+            setup_lines.append("from scipy import stats")
+        else:
+            setup_lines.append(f"import {imp}")
     setup_lines.append("")
     setup_lines.append(f"MISSING_TOKENS = {MISSING_TOKENS!r}")
     if need_str_helper[0]:
@@ -1165,6 +1273,18 @@ def build_v2_pipeline_sections(
             }
         )
 
+    if bio_code is not None:
+        sec_num = len(sections) + 1
+        analysis_name = str(bio_spec["analysis_type"])  # type: ignore[index]
+        sections.append(
+            {
+                "id": "bio",
+                "title": "Scientific Analysis",
+                "markdown": f"## {sec_num}. Scientific Analysis (`{analysis_name}`)\nReproduce standalone scientific analysis on `df_filtered`.",
+                "code": bio_code,
+            }
+        )
+
     return sections
 
 
@@ -1173,14 +1293,16 @@ def generate_v2_script(
     filter_state: FilterState,
     stats_spec: Optional[Mapping[str, Any]] = None,
     plot_spec: Optional[Mapping[str, Any]] = None,
+    bio_spec: Optional[Mapping[str, Any]] = None,
     store: Optional[DatasetStore] = None,
 ) -> str:
-    """Generate a complete standalone v2 Python script covering load, transforms, filters, stats & plots."""
+    """Generate a complete standalone Python script covering load, transforms, filters, stats, plots & v3 bio analyses."""
     sections = build_v2_pipeline_sections(
         stored,
         filter_state,
         stats_spec=stats_spec,
         plot_spec=plot_spec,
+        bio_spec=bio_spec,
         store=store,
     )
     return "\n\n".join(section["code"].rstrip("\n") for section in sections) + "\n"

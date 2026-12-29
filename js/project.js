@@ -6,8 +6,12 @@
  */
 
 import { fetchBlob, fetchJson } from "./api.js";
+import { getBatchStudioState } from "./batch_pipeline.js";
 import { buildPlotRequestSpec, getChartConfig, vizState } from "./charts.js";
 import { getComposerConfig } from "./composer.js";
+import { applyDashboardConfig, getDashboardConfig } from "./dashboard.js";
+import { getPlateLayout, setPlateLayout } from "./plate_editor.js";
+import { applySplitViewConfig, getSplitViewConfig } from "./split_view.js";
 import {
   byId,
   clearError,
@@ -55,6 +59,12 @@ export function toggleExportMenu() {
     return;
   }
   const willOpen = menu.hidden;
+  if (willOpen) {
+    const rect = btn.getBoundingClientRect();
+    menu.style.top = `${Math.round(rect.bottom + 4)}px`;
+    menu.style.right = `${Math.max(8, Math.round(window.innerWidth - rect.right))}px`;
+    menu.style.left = "auto";
+  }
   menu.hidden = !willOpen;
   btn.setAttribute("aria-expanded", willOpen ? "true" : "false");
 }
@@ -152,6 +162,9 @@ export async function generateAndShowCode({ openDialog = false, includeExtras = 
     if (state.lastStatsSpec) {
       body.stats_spec = state.lastStatsSpec;
     }
+    if (state.lastBioSpec) {
+      body.bio_spec = state.lastBioSpec;
+    }
     const plotSpec = buildApiPlotSpec();
     if (plotSpec) {
       body.plot_spec = plotSpec;
@@ -234,6 +247,7 @@ export async function exportJupyterNotebook() {
     filter_state: buildValidFilterState(),
     stats_spec: state.lastStatsSpec || null,
     plot_spec: buildApiPlotSpec(),
+    bio_spec: state.lastBioSpec || null,
   };
 
   try {
@@ -366,6 +380,7 @@ export async function saveProjectBundle() {
   const stem = extractFilenameStem(state.filename || "workspace");
   const fallbackName = `${stem}.datalens.json`;
 
+  const batchState = getBatchStudioState();
   const uiState = {
     theme: state.theme,
     active_tab: state.activeTab,
@@ -375,6 +390,11 @@ export async function saveProjectBundle() {
     stats_spec: state.lastStatsSpec || null,
     virtual_mode: Boolean(state.virtualMode),
     show_sparklines: Boolean(state.showSparklines),
+    dashboard: getDashboardConfig(),
+    split_view: getSplitViewConfig(),
+    batch_recipes: batchState && batchState.recipe ? [batchState.recipe] : [],
+    plate_layout: getPlateLayout(),
+    bio_assays: state.lastBioSpec ? [state.lastBioSpec] : [],
   };
 
   try {
@@ -463,8 +483,17 @@ export async function loadProjectBundleFile(file) {
     if (ui.stats_spec) {
       emit("stats-restore", ui.stats_spec);
     }
+    if (ui.dashboard) {
+      applyDashboardConfig(ui.dashboard);
+    }
+    if (ui.plate_layout) {
+      setPlateLayout(ui.plate_layout, { silent: true });
+    }
     if (ui.active_tab) {
       emit("request-tab", ui.active_tab);
+    }
+    if (ui.split_view && ui.split_view.mode && ui.split_view.mode !== "single") {
+      applySplitViewConfig(ui.split_view);
     }
 
     showToast(
@@ -495,8 +524,9 @@ export function bindProjectEvents() {
   }
 
   document.addEventListener("click", (evt) => {
-    const wrap = byId("export-dropdown-wrap");
-    if (wrap && !wrap.contains(evt.target)) {
+    const menu = byId("export-menu");
+    const btn = byId("btn-export-menu");
+    if (menu && !menu.hidden && !menu.contains(evt.target) && (!btn || !btn.contains(evt.target))) {
       closeExportMenu();
     }
   });
