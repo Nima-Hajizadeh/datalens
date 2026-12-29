@@ -55,48 +55,51 @@ To achieve **Target 1 (`<= 2,000 ms` online cached reload to sample table)** wit
 
 ---
 
-## Phase 3 — Optimization Passes & Before/After Verification (`V3-39`–`V3-45`)
+## Phase 3 — Merged `main` (Phase 1 + Phase 2 + Phase 3) Optimization & Verification (`V3-39`–`V3-45`)
 
-- **Branch / Base Commit:** `v3/perf-arch` (built on `main` `86c260d` + Phase 3 performance commits)
-- **Measured Timestamp (UTC):** `2026-12-29T18:25:37Z`
-- **Trials per Target:** `3` runs each in real headless Chrome (`Playwright`, `channel="chrome"`) via `scripts/benchmark.py --runs 3`
+- **Verified `main` Commit:** `d6bb1bc` (merged `v3/perf-arch` `c046075` onto Phase 1 + Phase 2 `main` at `d9f53f6`, plus Frame-1 paint-priority & zero-churn filter polish at `d6bb1bc`)
+- **Measured Timestamp (UTC):** `2026-12-29T19:03:35Z`
+- **Trials per Target:** `3` runs each in real headless Chrome (`Playwright`, `channel="chrome"`) via `scripts/benchmark.py --runs 3` against a freshly built `61.83 MB` `_site/` static bundle (`40.47 MB` wheels) and local FastAPI on `127.0.0.1`
 - **Result:** **`7 / 7 PASS`** (`all_passed: true`), `0` external network requests, `0` console/page errors, `0` shortcuts or weakened assertions
 
-| # | Target | Phase 0 Baseline (`c9eadc0`) | Phase 3 Final | v3 Goal | Improvement | Status |
+| # | Target | Phase 0 Baseline (`c9eadc0`) | Merged Phase 1+2+3 (`d6bb1bc`) | v3 Goal | Improvement | Status |
 |---:|---|---:|---:|---:|---:|:---:|
-| **1** | **Online, cached reload → sample table** | `7,481.3 ms` (~22s live) | **`133.2 ms`** (cold `423.5 ms`; runs `[199.2, 133.3, 130.2]`) | `<= 2,000 ms` | **56.1× faster** | **PASS** |
-| **2** | **Local, upload 200k rows → table** | `160.1 ms` | **`154.2 ms`** (runs `[187.5, 142.8, 154.2]`) | `<= 800 ms` | **5.2× under target** | **PASS** |
-| **3** | **Filter, sort, search @ 200k (post-debounce)** | `925.9 ms` (`search_num`) | **`153.5 ms`** (`filter: 41.4`, `sort: 72.9`, `search_text: 61.5`, `search_num: 153.5`) | `<= 200 ms` | **6.0× faster** | **PASS** |
-| **4** | **Return to already-computed view** | `64.2 ms` (page `79.0 ms`) | **`26.1 ms`** (runs `[46.3, 26.1, 25.9]`; page `43.4 ms`) | `<= 50 ms` | **2.5× faster** | **PASS** |
-| **5** | **DOM elements w/ 500 columns** | `51,310` | **`1,401`** (`load: 1,225`, `mid: 1,401`, `end: 1,227`; `table: 685`) | `<= 3,000` | **36.6× fewer nodes** | **PASS** |
-| **6** | **Longest freeze, 500 cols, 4× CPU** | `1,250.0 ms` | **`33.3 ms`** (runs `[33.3, 16.8, 16.8]`; median `16.8 ms`) | `<= 100 ms` | **37.5× shorter** | **PASS** |
+| **1** | **Online, cached reload → sample table** | `7,481.3 ms` (~22s live) | **`148.2 ms`** (cold `409.9 ms`; runs `[214.8, 148.2, 148.2]`) | `<= 2,000 ms` | **50.5× faster** | **PASS** |
+| **2** | **Local, upload 200k rows → table** | `160.1 ms` | **`179.1 ms`** (runs `[179.3, 168.1, 179.1]`) | `<= 800 ms` | **4.5× under target** | **PASS** |
+| **3** | **Filter, sort, search @ 200k (post-debounce)** | `925.9 ms` (`search_num`) | **`134.1 ms`** (`filter: 38.0`, `sort: 73.7`, `search_text: 54.0`, `search_num: 134.1`) | `<= 200 ms` | **6.9× faster** | **PASS** |
+| **4** | **Return to already-computed view** | `64.2 ms` (page `79.0 ms`) | **`28.3 ms`** (runs `[44.2, 28.3, 25.7]`; page `41.0 ms`) | `<= 50 ms` | **2.3× faster** | **PASS** |
+| **5** | **DOM elements w/ 500 columns** | `51,310` | **`1,432`** (`load: 1,256`, `mid: 1,432`, `end: 1,258`; `table: 685`) | `<= 3,000` | **35.8× fewer nodes** | **PASS** |
+| **6** | **Longest freeze, 500 cols, 4× CPU** | `1,250.0 ms` | **`33.4 ms`** (runs `[33.4, 33.3, 33.4]`; worst phase `sort`/`hscroll`) | `<= 100 ms` | **37.4× shorter** | **PASS** |
 | **7** | **Requests / filter change (panels closed)** | `4` | **`1`** (`POST /api/query`) | `1` | **4× fewer requests** | **PASS** |
+
+*(Pre-merge `v3/perf-arch` `c046075` reference run at `2026-12-29T18:25:37Z`, independently QA-verified in `#136`, also passed `7/7`: T1 `133.2 ms`, T2 `154.2 ms`, T3 `153.5 ms`, T4 `26.1 ms`, T5 `1,401`, T6 `33.3 ms`, T7 `1`. Merging Phase 2's stylesheets and listeners initially bumped merged-`main` T4 to `53.8 ms` right after T3; eliminating redundant synchronous DOM rebuilds and paint-prioritizing the table on Frame 1 in `d6bb1bc` dropped merged-`main` T4 to **`28.3 ms`** and T3 from `168.0 ms` to **`134.1 ms`** with zero skipped updates.)*
 
 ### Phase 3 Engineering Breakdown by Target
 
-1. **T1 — Online Cached Reload → Sample Table (`7,481.3 ms` → `133.2 ms`, 56.1× speedup):**
+1. **T1 — Online Cached Reload → Sample Table (`7,481.3 ms` → `148.2 ms`, 50.5× speedup):**
    - Replaced eager Pyodide startup in [`frontend/js/pyodide_client.js`](frontend/js/pyodide_client.js) with the production **Hybrid Browser Router**: `warmupPyodide()` starts only `frontend/js/data_engine_worker.js` (~5 ms, `0` WASM/wheel requests), serving `/api/sample`, CSV/TSV/TXT/JSON/NDJSON/`.gz` upload & preview, `/api/query`, `/api/column-stats`, CSV/TSV `/api/export`, `/api/datasets` list/rename/delete/history, `/facets`, `/profiles`, and `/autocomplete` with 100% parity.
    - Deferred silent background `/api/datasets/{id}/quality` pre-scans in [`frontend/js/api.js`](frontend/js/api.js) when Pyodide has not yet booted (`qualityStale` remains `true`, so opening the Quality tab immediately boots Pyodide lazily and computes the full Gene Guard report).
-   - Implemented transparent lazy-Pyodide handoff on first scientific Python request (Statistics, Plots, Quality, Transforms/Undo/Redo, Bio/Assays, Batch, Dashboards, Join/Concat, Codegen, Reports, Project Save/Load, Excel/Parquet, smart-skip uploads): exports raw dataset snapshot via `export_snapshot`, replays into Pyodide with bidirectional `jsId <-> pyId` rewriting, and marks mutated datasets delegated (`mark_delegated`).
+   - Implemented transparent lazy-Pyodide handoff on first scientific Python request (Statistics, Plots, Quality, Transforms/Undo/Redo, Bio/Assays, Batch, Dashboards, Join/Concat, Codegen, Reports, Project Save/Load, Excel/Parquet, smart-skip uploads): exports raw dataset snapshot via `export_snapshot`, replays into Pyodide with bidirectional `jsId <-> pyId` rewriting, and marks mutated/combined datasets delegated (`mark_delegated`).
    - Removed `{ cache: "no-store" }` from `fetchTextOrThrow` and `fetchBytesOrThrow` in [`frontend/js/pyodide_worker.js`](frontend/js/pyodide_worker.js) so Chrome HTTP cache (`ETag`/`Cache-Control`) serves bundled assets across reloads.
    - Resolved **`BUG-V3-11`** with zero startup overhead: `pyodide_worker.js` lazily fetches and mounts `../vendor/plotly-2.35.2.min.js` at `/datalens/frontend/vendor/plotly-2.35.2.min.js` only when `POST /api/export/dashboard-html` or `POST /api/export/report` is invoked.
 
-2. **T2 — Local 200k-Row Upload → Table (`160.1 ms` → `154.2 ms`):**
-   - Protected against regressions (5.2× under the `800 ms` target) while keeping full dtype inference, missing-token parsing, and schema inspection intact.
+2. **T2 — Local 200k-Row Upload → Table (`160.1 ms` → `179.1 ms`):**
+   - Protected against regressions (4.5× under the `800 ms` target) while keeping full dtype inference, missing-token parsing, and schema inspection intact.
 
-3. **T3 — 200k Filter, Sort, Search Post-Debounce (`925.9 ms` → `153.5 ms`, 6.0× speedup):**
-   - Root cause: `backend/filters.py::_evaluate_search` called Python-loop `series.astype(str)` across 4 `float64` columns (800,000 Python `float.__str__` calls per numeric search), plus pre-Phase-1 concurrent panels magnified contention.
+3. **T3 — 200k Filter, Sort, Search Post-Debounce (`925.9 ms` → `134.1 ms`, 6.9× speedup):**
+   - Root cause: `backend/filters.py::_evaluate_search` called Python-loop `series.astype(str)` across 4 `float64` columns (800,000 Python `float.__str__` calls per numeric search), plus concurrent sidebar scans competed for CPU/GIL with `/api/query`.
    - Fix in [`backend/filters.py`](backend/filters.py): added optional-PyArrow (`_HAS_PYARROW`) exact-parity C++ acceleration (`_match_numeric_column_pyarrow`):
      - Integer columns (`int*`/`uint*`/`Int*`/`UInt*`): skip immediately if `query` contains non-integer characters; otherwise C++ `pyarrow.compute.cast(..., string)` + `match_substring(..., ignore_case=False)`.
      - IEEE-754 `float64` columns: mathematically partition non-null candidates into finite non-integer floats in `[1e-4, 1e10)` — verified **0 diffs across 700,010+ random/boundary floats** against Python `float.__str__` — evaluated in C++ via `pc.cast` + `pc.match_substring(ignore_case=False)` (skipped entirely if query contains `e`/`i`/`n`/`f`/`+`), while all edge values (`0.0`, `-0.0`, whole floats needing `.0`, `|x| < 1e-4`, `|x| >= 1e10`, `±inf`) run through exact Pandas `series.astype(str)`. Falls back cleanly to Pandas inside Pyodide where PyArrow is omitted.
-   - Backend 200k search latency dropped from `~245 ms` to `~74–81 ms` (`e-05` dropped from `246 ms` to `18.4 ms`); full Chrome post-debounce numeric search dropped from `925.9 ms` to **`153.5 ms`**.
+   - Combined with Frame-1 table paint prioritization (`d6bb1bc`, letting `/api/query` start ahead of secondary sidebar scans), full Chrome post-debounce numeric search dropped from `925.9 ms` to **`134.1 ms`** (`filter: 38.0 ms`, `sort: 73.7 ms`, `search_text: 54.0 ms`).
 
-4. **T4 — Return to Already-Computed View (`64.2 ms` → `26.1 ms`, 2.5× speedup):**
-   - Added a strictly bounded client-side read-query LRU cache (`MAX_CLIENT_CACHE_ENTRIES = 64`, `<= 2 MB` payload guard) in [`frontend/js/api.js`](frontend/js/api.js) caching `POST /api/query`, `/api/column-stats`, `/facets`, and `/profiles` with automatic per-dataset/global invalidation on every mutating endpoint (`/upload`, `/sample`, `/transforms`, `/undo`, `/redo`, `/rollback`, `/recipe`, `/steps`, `/join`, `/concat`, `/project/load`, `PATCH`, `DELETE`, `dataset-cleared`).
-   - Added synchronous cache consumption (`consumeCachedJsonResponseSync`) in [`frontend/js/table.js`](frontend/js/table.js), header signature memoization (`buildHeaderSignature` skipping redundant `<thead>` rebuilds when columns/sort/widths/pins/selection are unchanged), and single-call `tableBody.replaceChildren(fragment)` DOM swaps.
+4. **T4 — Return to Already-Computed View (`64.2 ms` → `28.3 ms`, 2.3× speedup):**
+   - Added a strictly bounded client-side read-query LRU cache (`MAX_CLIENT_CACHE_ENTRIES = 64`, `<= 2 MB` payload guard) in [`frontend/js/api.js`](frontend/js/api.js) caching `POST /api/query`, `/api/column-stats`, `/facets`, `/profiles`, and read-only v3 endpoints with automatic per-dataset/global invalidation on every mutating endpoint (`/upload`, `/sample`, `/transforms`, `/undo`, `/redo`, `/rollback`, `/recipe`, `/steps`, `/join`, `/concat`, `/project/load`, `PATCH`, `DELETE`, `dataset-cleared`).
+   - Added synchronous cache consumption (`consumeCachedJsonResponseSync`) in [`frontend/js/table.js`](frontend/js/table.js), header signature memoization (`buildHeaderSignature` skipping redundant `<thead>` and sparkline SVG rebuilds when headers are unchanged), `clearCellSelection()` empty-selection short-circuit, and single-call `tableBody.replaceChildren(fragment)` DOM swaps.
+   - In [`frontend/js/brushing.js`](frontend/js/brushing.js), [`frontend/js/filters.js`](frontend/js/filters.js), and [`frontend/js/main.js`](frontend/js/main.js) (`d6bb1bc`): short-circuited `syncTableRowHighlights()` when nothing is brushed, skipped synchronous Quick Facet rebuilds when toggling non-faceted rule columns, and scheduled secondary sidebar refreshes (Inspector/Facets/Profiles) immediately post-paint (`rAF` + `setTimeout(0)` with monotonic cancellation) so Frame 1 paints the primary Data Table cleanly without skipping any sidebar updates.
 
-5. **T5 & T6 — 500-Column DOM Count (`51,310` → `1,401`, 36.6× reduction) & 4× CPU Freeze (`1,250.0 ms` → `33.3 ms`, 37.5× reduction):**
-   - Combined Phase 1's 2D horizontal/vertical table virtualization (`table.js`, `685` table nodes), delegated click handling, single-`<path>` sparklines, and lazy column checklist with a surgical lazy-DOM render guard in [`frontend/js/quality.js`](frontend/js/quality.js): initial Phase 3 profiling caught `5,257` hidden `<tr>/<td>` nodes being mounted into hidden `#panel-quality` on 500-column datasets when the background quality scan completed (`6,483` total DOM nodes at `at_end_hvscroll`). Keeping `#quality-badge` and `state.lastQualityReport` updated in background while deferring `renderQualityReport()` until `tab-activated("quality")` dropped peak 500-column DOM count from `6,483` to **`1,401`** and 4× CPU longest freeze to **`33.3 ms`**.
+5. **T5 & T6 — 500-Column DOM Count (`51,310` → `1,432`, 35.8× reduction) & 4× CPU Freeze (`1,250.0 ms` → `33.4 ms`, 37.4× reduction):**
+   - Combined Phase 1's 2D horizontal/vertical table virtualization (`table.js`, `685` table nodes), delegated click handling, single-`<path>` sparklines, and lazy column checklist with a surgical lazy-DOM render guard in [`frontend/js/quality.js`](frontend/js/quality.js): initial Phase 3 profiling caught `5,257` hidden `<tr>/<td>` nodes being mounted into hidden `#panel-quality` on 500-column datasets when the background quality scan completed (`6,483` total DOM nodes at `at_end_hvscroll`). Keeping `#quality-badge` and `state.lastQualityReport` updated in background while deferring `renderQualityReport()` until `tab-activated("quality")` dropped peak 500-column DOM count from `6,483` to **`1,432`** and 4× CPU longest freeze to **`33.4 ms`**.
 
 6. **T7 — Requests per Filter Change, Panels Closed (`4` → `1`):**
    - Verified strictly `1` request (`POST /api/query`) across both filter changes over a 1.6s quiet window with panels closed.

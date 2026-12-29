@@ -1,6 +1,6 @@
 # DataLens v3 — Frozen Product Backlog
 
-- **Status:** **FROZEN (Wave 0 Governance Freeze)** — `38 / 49` Done (Phases 0, 1 & 2 complete: `V3-01`–`V3-38`), `11 / 49` Planned
+- **Status:** **FROZEN (Wave 0 Governance Freeze)** — `45 / 49` Done (Phases 0, 1, 2 & 3 complete: `V3-01`–`V3-45`), `4 / 49` Planned (Phase 4)
 - **Baseline Anchors:**
   - DataLens v1: annotated git tag `v1` (`9898fa5`, 164 tests)
   - DataLens v2: annotated git tag `v2` (`1be6a47`, 421 tests: 396 backend `-W error` clean + 25 Playwright Chrome E2E)
@@ -37,9 +37,9 @@ Every item in `V3-01`–`V3-49` MUST uphold these standing invariants across eve
 | **Phase 2A — Mandatory Scientific Features** | `V3-12`–`V3-20` | 9 | 9 | 0 | 9 | 0 | **`9 / 9 Done`** |
 | **Phase 2B — Mandatory Data & Workflow Features** | `V3-21`–`V3-26` | 6 | 6 | 0 | 6 | 0 | **`6 / 6 Done`** |
 | **Phase 2C — Curated Web-Researched Features (12 Items)** | `V3-27`–`V3-38` | 12 | 0 | 12 (`7` Sci + `5` WF) | 0 | 12 | **`12 / 12 Done`** |
-| **Phase 3 — 7 Performance Targets & `PERF.md`** | `V3-39`–`V3-45` | 7 | 7 | 0 | 7 | 0 | `0 / 7 Done` |
+| **Phase 3 — 7 Performance Targets & `PERF.md`** | `V3-39`–`V3-45` | 7 | 7 | 0 | 7 | 0 | **`7 / 7 Done`** |
 | **Phase 4 — Adversarial QA, Dual-Runtime Parity & Deploy** | `V3-46`–`V3-49` | 4 | 4 | 0 | 4 | 0 | `0 / 4 Done` |
-| **Total** | **`V3-01`–`V3-49`** | **49** | **37** | **12** | **37** | **12** | **`38 / 49 Done`** |
+| **Total** | **`V3-01`–`V3-49`** | **49** | **37** | **12** | **37** | **12** | **`45 / 49 Done`** |
 
 ---
 
@@ -126,13 +126,13 @@ All 7 targets are measured honestly in real headless Chrome via `scripts/benchma
 
 | ID | Performance Target | v2 Baseline | v3 Target | Primary Engineering Strategy | Priority | Status | Evidence |
 | :--- | :--- | :---: | :---: | :--- | :---: | :---: | :--- |
-| **V3-39** | **Target 1: Online, cached reload to sample table** | `22 s` | **`<= 2.0 s`** | Zero-dependency JS DataEngine Web Worker (`V3-03`) parses real TSV + renders table immediately; lazy-load Pyodide ONLY on analysis/charts/transforms/Excel/Parquet; remove `cache: "no-store"` busting on static assets. | P0 | Planned | — |
-| **V3-40** | **Target 2: Local, upload 200,000 rows to table** | `1.6 s` | **`<= 0.8 s`** | Zero-copy/PyArrow ingest fast-path optimization, avoid redundant initial `/profiles`/`/facets`/`/column-stats` fetches when panels closed, streamlined JSON row serialization for first viewport page. | P0 | Planned | — |
-| **V3-41** | **Target 3: Filter, sort, search at 200,000 rows (post-debounce)** | *(measure in `V3-02`)* | **`<= 200 ms`** | Vectorized PyArrow/NumPy mask & mergesort paths, cached lowered string columns / prefix search acceleration, zero unnecessary DataFrame copies on read-only query views. | P0 | Planned | — |
-| **V3-42** | **Target 4: Return to an already-computed view** | *(measure in `V3-02`)* | **`<= 50 ms`** | Bounded client-side LRU view cache keyed by `(dataset_id, step_cursor, canonical_filter_state, sort, search, page/offset)` + server filtered-frame cache with strict invalidation on transform/delete. | P0 | Planned | — |
-| **V3-43** | **Target 5: DOM elements with 500 columns** | `47,000` | **`<= 3,000`** | Horizontal column virtualization (activating when visible cols `> 24`, rendering pinned + viewport ± 3 overscan) + vertical row windowing + lazy-mounted `<select>`/`#columns-checklist` + single-`<path>` sparklines (off by default when cols `> 50`). | P0 | Planned | — |
-| **V3-44** | **Target 6: Longest main-thread freeze, 500 cols, 4× CPU throttle** | `950 ms` | **`<= 100 ms`** | Prefix-sum column geometry (zero `getBoundingClientRect` layout thrashing), single delegated click listener on `#table-body`, `DocumentFragment` / keyed DOM recycling, chunked/rAF-scheduled updates verified via CDP `4×` CPU throttle (`longtask` + max `rAF` delta). | P0 | Planned | — |
-| **V3-45** | **Target 7: Requests per filter change, panels closed + `PERF.md`** | `4` | **`1`** | Defer `/facets`, `/profiles`, `/column-stats`, `/quality` until panel/view is open; single `POST /api/query` per filter change; publish complete before/after benchmark tables & 3-approach logs in `PERF.md`. | P0 | Planned | — |
+| **V3-39** | **Target 1: Online, cached reload to sample table** | `22 s` (`7.48 s` loopback) | **`<= 2.0 s`** | Zero-dependency JS DataEngine Web Worker (`V3-03`) parses real TSV + renders table immediately; lazy-load Pyodide ONLY on analysis/charts/transforms/Excel/Parquet; remove `cache: "no-store"` busting on static assets. | P0 | **Done** | Merged `d6bb1bc`: **`148.2 ms`** (cold `409.9 ms`, **50.5× faster**; `0` Pyodide fetches on load; `pyodide_client.js`, `pyodide_worker.js`, `test_v3_perf.py`, `PERF.md`) |
+| **V3-40** | **Target 2: Local, upload 200,000 rows to table** | `1.6 s` (`160.1 ms` v2) | **`<= 0.8 s`** | Zero-copy/PyArrow ingest fast-path optimization, avoid redundant initial `/profiles`/`/facets`/`/column-stats` fetches when panels closed, streamlined JSON row serialization for first viewport page. | P0 | **Done** | Merged `d6bb1bc`: **`179.1 ms`** (runs `[179.3, 168.1, 179.1]`, **4.5× under target**; `PERF.md`) |
+| **V3-41** | **Target 3: Filter, sort, search at 200,000 rows (post-debounce)** | `925.9 ms` (`c9eadc0`) | **`<= 200 ms`** | Vectorized PyArrow/NumPy mask & mergesort paths, cached lowered string columns / prefix search acceleration, zero unnecessary DataFrame copies on read-only query views. | P0 | **Done** | Merged `d6bb1bc`: **`134.1 ms`** (`filter: 38.0`, `sort: 73.7`, `search_text: 54.0`, `search_num: 134.1`; **6.9× faster**; `backend/filters.py` PyArrow C++ exact parity + `main.js` paint priority, `test_v3_perf.py`) |
+| **V3-42** | **Target 4: Return to an already-computed view** | `64.2 ms` (`c9eadc0`) | **`<= 50 ms`** | Bounded client-side LRU view cache keyed by `(dataset_id, step_cursor, canonical_filter_state, sort, search, page/offset)` + server filtered-frame cache with strict invalidation on transform/delete. | P0 | **Done** | Merged `d6bb1bc`: **`28.3 ms`** (runs `[44.2, 28.3, 25.7]`, page `41.0 ms`; **2.3× faster**; `api.js` LRU + `table.js` sync hit/header memo + `main.js`/`brushing.js` Frame-1 paint priority, `test_v3_perf.py`) |
+| **V3-43** | **Target 5: DOM elements with 500 columns** | `51,310` (`c9eadc0`) | **`<= 3,000`** | Horizontal column virtualization (activating when visible cols `> 24`, rendering pinned + viewport ± 3 overscan) + vertical row windowing + lazy-mounted `<select>`/`#columns-checklist` + single-`<path>` sparklines (off by default when cols `> 50`). | P0 | **Done** | Merged `d6bb1bc`: **`1,432`** peak DOM nodes (`load: 1,256`, `mid: 1,432`, `end: 1,258`, `table: 685`; **35.8× fewer nodes**; `table.js` 2D virtualization + `quality.js` lazy DOM render) |
+| **V3-44** | **Target 6: Longest main-thread freeze, 500 cols, 4× CPU throttle** | `1,250.0 ms` (`c9eadc0`) | **`<= 100 ms`** | Prefix-sum column geometry (zero `getBoundingClientRect` layout thrashing), single delegated click listener on `#table-body`, `DocumentFragment` / keyed DOM recycling, chunked/rAF-scheduled updates verified via CDP `4×` CPU throttle (`longtask` + max `rAF` delta). | P0 | **Done** | Merged `d6bb1bc`: **`33.4 ms`** worst freeze under real CDP 4× CPU throttle (runs `[33.4, 33.3, 33.4]`; **37.4× shorter**; `PERF.md`) |
+| **V3-45** | **Target 7: Requests per filter change, panels closed + `PERF.md`** | `4` | **`1`** | Defer `/facets`, `/profiles`, `/column-stats`, `/quality` until panel/view is open; single `POST /api/query` per filter change; publish complete before/after benchmark tables & 3-approach logs in `PERF.md`. | P0 | **Done** | Merged `d6bb1bc`: strictly **`1`** request (`POST /api/query`) on both filter changes with panels closed; full 7/7 merged before/after log published in `PERF.md` |
 
 ---
 
