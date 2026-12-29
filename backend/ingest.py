@@ -36,6 +36,10 @@ CATEGORICAL_MAX_UNIQUE: int = 50
 SNIFF_BYTES: int = 65536
 STREAM_CHUNK_SIZE: int = 1024 * 1024  # 1 MB streaming chunks
 ALLOWED_COLUMN_TYPES: frozenset[str] = frozenset({"numeric", "categorical", "text"})
+MAX_SKIP_ROWS: int = 500
+MAX_HEADER_SCAN_LINES: int = 200
+MAX_INSTRUMENT_META_ENTRIES: int = 100
+_META_KV_RE = re.compile(r"^\s*#*\s*([^:=\t,;]{1,80}?)\s*[:=]\s*(.+?)\s*$")
 
 _ALLOWED_DELIMITERS = (",", "\t", ";")
 # Matches stripped strings that are either leading-zero whole numbers (e.g., 007, 00, -007)
@@ -72,6 +76,10 @@ class IngestResult:
     sheet_name: Optional[str] = None
     sheets: list[str] = field(default_factory=list)
     type_overrides: dict[str, ColumnType] = field(default_factory=dict)
+    instrument_meta: dict[str, str] = field(default_factory=dict)
+    skip_rows: int = 0
+    header_anchor: Optional[str] = None
+    detected_skip_rows: int = 0
 
 
 def compute_missing_pct(missing_count: int, total_rows: int) -> float:
@@ -221,6 +229,402 @@ def _read_raw_header(raw_bytes: bytes, encoding: str, delimiter: str) -> list[st
         raise IngestError(f"Failed to read file header: {exc}") from exc
 
     raise IngestError("File is empty or contains no header row.")
+
+
+# ---------------------------------------------------------------------------
+# Smart Instrument Header Skipper & Preamble Metadata Capture (V3-35 / R-WF-02)
+# ---------------------------------------------------------------------------
+
+
+def _validate_skip_rows(skip_rows: int) -> int:
+    """Validate manual skip_rows count (0..MAX_SKIP_ROWS)."""
+    if isinstance(skip_rows, bool) or not isinstance(skip_rows, int):
+        raise IngestError(
+            f"Invalid skip_rows {skip_rows!r}: expected an integer between 0 and {MAX_SKIP_ROWS}."
+        )
+    if skip_rows < 0 or skip_rows > MAX_SKIP_ROWS:
+        raise IngestError(
+            f"Invalid skip_rows {skip_rows}: must be between 0 and {MAX_SKIP_ROWS}."
+        )
+    return skip_rows
+
+
+def _validate_header_anchor(header_anchor: Optional[str]) -> Optional[str]:
+    """Validate optional keyword header_anchor string."""
+    if header_anchor is None:
+        return None
+    if not isinstance(header_anchor, str):
+        raise IngestError("Invalid header_anchor: expected a string keyword.")
+    cleaned = header_anchor.strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > 200:
+        raise IngestError("header_anchor exceeds maximum length of 200 characters.")
+    return cleaned
+
+
+def _is_numeric_like_cell(text: str) -> bool:
+    """Return True if a trimmed string parses as a finite float."""
+    s = text.strip()
+    if not s:
+        return False
+    try:
+        return math.isfinite(float(s))
+    except ValueError:
+        return False
+
+
+def _split_line_cells(line: str, delimiter: str) -> list[str]:
+    """Split a single delimited text line cleanly via csv.reader with fallback."""
+    try:
+        return next(csv.reader([line], delimiter=delimiter))
+    except (csv.Error, StopIteration):
+        return line.split(delimiter)
+
+
+def _store_meta_entry(meta: dict[str, str], key: str, value: str) -> None:
+    """Insert a unique string key-value entry into instrument_meta up to capacity."""
+    if len(meta) >= MAX_INSTRUMENT_META_ENTRIES:
+        return
+    clean_k = key.strip()
+    clean_v = value.strip()
+    if not clean_k:
+        return
+    if clean_k not in meta:
+        meta[clean_k] = clean_v
+        return
+    suffix = 2
+    cand = f"{clean_k}_{suffix}"
+    while cand in meta:
+        suffix += 1
+        cand = f"{clean_k}_{suffix}"
+    meta[cand] = clean_v
+
+
+def _parse_instrument_meta_lines(
+    lines: Sequence[str],
+    *,
+    delimiter: Optional[str] = None,
+) -> dict[str, str]:
+    """Extract read-only key-value instrument metadata from skipped delimited preamble lines."""
+    meta: dict[str, str] = {}
+    banner_idx = 0
+    for raw_line in lines:
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        # 1. Check explicit delimited 2-cell key/value (e.g., "Instrument,Tecan Spark" or "Date\t2026-01-01")
+        if delimiter is not None and delimiter in raw_line:
+            cells = [c.strip() for c in _split_line_cells(raw_line, delimiter)]
+            non_empty = [c for c in cells if c != ""]
+            if len(non_empty) == 2 and not _is_numeric_like_cell(non_empty[0]):
+                k = non_empty[0].lstrip("#").rstrip(":").strip()
+                if k:
+                    _store_meta_entry(meta, k, non_empty[1])
+                    continue
+        # 2. Check Key: Value or Key = Value pattern (avoiding http/timestamp-only fragments)
+        m = _META_KV_RE.match(stripped)
+        if m:
+            k_cand, v_cand = m.group(1).strip(), m.group(2).strip()
+            if k_cand and not _is_numeric_like_cell(k_cand):
+                _store_meta_entry(meta, k_cand, v_cand)
+                continue
+        # 3. Fallback banner line
+        banner_idx += 1
+        cleaned_banner = stripped.lstrip("#").strip() or stripped
+        _store_meta_entry(meta, f"preamble_{banner_idx}", cleaned_banner)
+    return meta
+
+
+def _parse_instrument_meta_rows(rows: Sequence[Sequence[Any]]) -> dict[str, str]:
+    """Extract read-only key-value instrument metadata from skipped Excel preamble rows."""
+    meta: dict[str, str] = {}
+    banner_idx = 0
+    for row in rows:
+        non_empty = [
+            str(cell).strip()
+            for cell in row
+            if cell is not None and str(cell).strip() != ""
+        ]
+        if not non_empty:
+            continue
+        if len(non_empty) == 2 and not _is_numeric_like_cell(non_empty[0]):
+            k = non_empty[0].lstrip("#").rstrip(":").strip()
+            if k:
+                _store_meta_entry(meta, k, non_empty[1])
+                continue
+        if len(non_empty) == 1:
+            m = _META_KV_RE.match(non_empty[0])
+            if m and not _is_numeric_like_cell(m.group(1)):
+                _store_meta_entry(meta, m.group(1), m.group(2))
+                continue
+            banner_idx += 1
+            _store_meta_entry(meta, f"preamble_{banner_idx}", non_empty[0].lstrip("#").strip())
+            continue
+        banner_idx += 1
+        _store_meta_entry(meta, f"preamble_{banner_idx}", " | ".join(non_empty[:8]))
+    return meta
+
+
+def _choose_scan_delimiter(lines: Sequence[str], delimiter_hint: Optional[str]) -> str:
+    """Select the most consistent delimiter over the scanned prefix lines."""
+    if delimiter_hint in _ALLOWED_DELIMITERS:
+        return delimiter_hint
+    best_delim = ","
+    best_score = -1
+    sample_lines = [ln for ln in lines[:80] if ln.strip()]
+    for delim in _ALLOWED_DELIMITERS:
+        widths = [
+            sum(1 for c in _split_line_cells(ln, delim) if c.strip() != "")
+            for ln in sample_lines
+        ]
+        wide_counts: dict[int, int] = {}
+        for w in widths:
+            if w >= 2:
+                wide_counts[w] = wide_counts.get(w, 0) + 1
+        if not wide_counts:
+            score = 0
+        else:
+            top_w, top_freq = max(wide_counts.items(), key=lambda kv: (kv[1] * kv[0], kv[0]))
+            score = top_w * top_freq
+        if score > best_score:
+            best_score = score
+            best_delim = delim
+    return best_delim
+
+
+def detect_header_skip_rows_from_lines(
+    lines: Sequence[str],
+    *,
+    delimiter_hint: Optional[str] = None,
+) -> int:
+    """Conservatively detect how many instrument-metadata preamble lines precede a delimited header.
+
+    Returns 0 for normal tabular files whose header already starts on row 0.
+    """
+    if len(lines) < 2:
+        return 0
+    scan = list(lines[: min(100, len(lines))])
+    delim = _choose_scan_delimiter(scan, delimiter_hint)
+
+    row_info: list[tuple[int, str, list[str], int]] = []
+    for idx, line in enumerate(scan):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        cells = [c.strip() for c in _split_line_cells(line, delim)]
+        non_empty_count = sum(1 for c in cells if c != "")
+        row_info.append((idx, stripped, cells, non_empty_count))
+
+    if len(row_info) < 2:
+        return 0
+
+    # Check if first non-empty line already looks like a consistent tabular header
+    first_idx, first_str, first_cells, first_w = row_info[0]
+    subsequent_widths = [w for _, _, _, w in row_info[1:6]]
+    max_sub_w = max(subsequent_widths) if subsequent_widths else 0
+    if (
+        first_idx == 0
+        and not first_str.startswith("#")
+        and first_w >= 2
+        and first_w >= max_sub_w - 1
+        and all(abs(w - first_w) <= 1 for w in subsequent_widths[:3])
+    ):
+        return 0
+
+    # Look for the first multi-column (>=3) header-like row after narrower/comment preamble lines
+    for pos, (line_idx, stripped, cells, width) in enumerate(row_info):
+        if line_idx == 0:
+            continue
+        if stripped.startswith("#") or width < 3:
+            continue
+        # Ensure all earlier non-empty rows were narrower than this table or comment/meta lines
+        earlier_ok = all(
+            (e_str.startswith("#") or e_w < width or _META_KV_RE.match(e_str) is not None)
+            for _, e_str, _, e_w in row_info[:pos]
+        )
+        if not earlier_ok:
+            continue
+
+        # Verify at least 1 (ideally 2) subsequent rows match this column width
+        next_rows = row_info[pos + 1 : pos + 4]
+        if not next_rows:
+            continue
+        matching_next = sum(1 for _, _, _, nw in next_rows if nw >= 3 and abs(nw - width) <= 1)
+        needed = 1 if len(next_rows) == 1 else 2
+        if matching_next < needed:
+            continue
+
+        # Header should be predominantly non-numeric and have mostly distinct non-empty labels
+        non_empty_cells = [c for c in cells if c != ""]
+        numeric_cells = sum(1 for c in non_empty_cells if _is_numeric_like_cell(c))
+        if numeric_cells * 2 > len(non_empty_cells):
+            continue
+        if len(set(non_empty_cells)) < max(2, len(non_empty_cells) - 1):
+            continue
+
+        return line_idx
+
+    return 0
+
+
+def detect_header_skip_rows_from_xlsx_rows(raw_rows: Sequence[Sequence[Any]]) -> int:
+    """Conservatively detect how many preamble rows precede a tabular header in an Excel sheet."""
+    if len(raw_rows) < 2:
+        return 0
+    scan = raw_rows[: min(100, len(raw_rows))]
+    row_info: list[tuple[int, list[str], int]] = []
+    for idx, row in enumerate(scan):
+        cells = [
+            "" if cell is None else str(cell).strip()
+            for cell in row
+        ]
+        non_empty = [c for c in cells if c != ""]
+        if not non_empty:
+            continue
+        row_info.append((idx, non_empty, len(non_empty)))
+
+    if len(row_info) < 2:
+        return 0
+
+    first_idx, first_cells, first_w = row_info[0]
+    subsequent_widths = [w for _, _, w in row_info[1:6]]
+    max_sub_w = max(subsequent_widths) if subsequent_widths else 0
+    if (
+        first_idx == 0
+        and not first_cells[0].startswith("#")
+        and first_w >= 2
+        and first_w >= max_sub_w - 1
+        and all(abs(w - first_w) <= 1 for w in subsequent_widths[:3])
+    ):
+        return 0
+
+    for pos, (row_idx, non_empty, width) in enumerate(row_info):
+        if row_idx == 0 or width < 3 or non_empty[0].startswith("#"):
+            continue
+        earlier_ok = all(
+            (e_cells[0].startswith("#") or e_w < width or (e_w == 1 and _META_KV_RE.match(e_cells[0]) is not None))
+            for _, e_cells, e_w in row_info[:pos]
+        )
+        if not earlier_ok:
+            continue
+        next_rows = row_info[pos + 1 : pos + 4]
+        if not next_rows:
+            continue
+        matching_next = sum(1 for _, _, nw in next_rows if nw >= 3 and abs(nw - width) <= 1)
+        needed = 1 if len(next_rows) == 1 else 2
+        if matching_next < needed:
+            continue
+        numeric_cells = sum(1 for c in non_empty if _is_numeric_like_cell(c))
+        if numeric_cells * 2 > len(non_empty):
+            continue
+        if len(set(non_empty)) < max(2, len(non_empty) - 1):
+            continue
+        return row_idx
+
+    return 0
+
+
+def _find_anchor_row_in_lines(lines: Sequence[str], anchor: str) -> int:
+    """Return 0-based line index of first line containing anchor (case-insensitive)."""
+    needle = anchor.lower()
+    limit = min(len(lines), MAX_HEADER_SCAN_LINES)
+    for idx in range(limit):
+        if needle in lines[idx].lower():
+            return idx
+    raise IngestError(
+        f"Header anchor {anchor!r} was not found within the first {limit} row(s). "
+        "Check the anchor text or switch to manual skip_rows."
+    )
+
+
+def _find_anchor_row_in_xlsx_rows(raw_rows: Sequence[Sequence[Any]], anchor: str) -> int:
+    """Return 0-based Excel row index of first row containing anchor (case-insensitive)."""
+    needle = anchor.lower()
+    limit = min(len(raw_rows), MAX_HEADER_SCAN_LINES)
+    for idx in range(limit):
+        joined = " ".join(str(c) for c in raw_rows[idx] if c is not None)
+        if needle in joined.lower():
+            return idx
+    raise IngestError(
+        f"Header anchor {anchor!r} was not found within the first {limit} row(s) of the worksheet. "
+        "Check the anchor text or switch to manual skip_rows."
+    )
+
+
+def _slice_delimited_bytes_after_skip(
+    raw_bytes: bytes,
+    encoding: str,
+    skip_rows: int,
+) -> tuple[bytes, str, list[str]]:
+    """Slice raw_bytes cleanly after skip_rows physical lines and return (body_bytes, body_encoding, preamble_lines)."""
+    if skip_rows <= 0:
+        return raw_bytes, encoding, []
+
+    if encoding == "utf-16":
+        full_text = raw_bytes.decode("utf-16")
+        all_lines = full_text.splitlines(keepends=True)
+        if skip_rows >= len(all_lines):
+            raise IngestError(
+                f"Cannot skip {skip_rows} row(s): file only contains {len(all_lines)} line(s)."
+            )
+        preamble = [ln.rstrip("\r\n") for ln in all_lines[:skip_rows]]
+        body_text = "".join(all_lines[skip_rows:])
+        if not body_text.strip():
+            raise IngestError(
+                f"No header or data rows remain after skipping {skip_rows} row(s)."
+            )
+        return body_text.encode("utf-8"), "utf-8", preamble
+
+    # Byte-accurate line slicing for utf-8, utf-8-sig, and latin-1 (O(header bytes))
+    start_pos = 0
+    if encoding == "utf-8-sig" and raw_bytes.startswith(codecs.BOM_UTF8):
+        start_pos = len(codecs.BOM_UTF8)
+        body_encoding = "utf-8"
+    else:
+        body_encoding = encoding
+
+    n = len(raw_bytes)
+    pos = start_pos
+    preamble_slices: list[bytes] = []
+    for _ in range(skip_rows):
+        if pos >= n:
+            raise IngestError(
+                f"Cannot skip {skip_rows} row(s): file has fewer than {skip_rows + 1} lines."
+            )
+        nl = raw_bytes.find(b"\n", pos)
+        cr = raw_bytes.find(b"\r", pos)
+        if nl == -1 and cr == -1:
+            raise IngestError(
+                f"Cannot skip {skip_rows} row(s): file has fewer than {skip_rows + 1} lines."
+            )
+        if cr != -1 and (nl == -1 or cr < nl):
+            line_end = cr
+            next_pos = cr + 2 if (cr + 1 < n and raw_bytes[cr + 1 : cr + 2] == b"\n") else cr + 1
+        else:
+            line_end = nl
+            next_pos = nl + 1
+        preamble_slices.append(raw_bytes[pos:line_end])
+        pos = next_pos
+
+    body_bytes = raw_bytes[pos:]
+    if not body_bytes or not body_bytes.strip():
+        raise IngestError(
+            f"No header or data rows remain after skipping {skip_rows} row(s)."
+        )
+    preamble_lines = [b.decode(body_encoding, errors="replace") for b in preamble_slices]
+    return body_bytes, body_encoding, preamble_lines
+
+
+def _extract_prefix_lines_for_scan(raw_bytes: bytes, encoding: str, max_lines: int = MAX_HEADER_SCAN_LINES) -> list[str]:
+    """Decode up to max_lines physical lines from the beginning of raw_bytes without full-file decoding."""
+    # Cap scan window at 512 KB (more than enough for 200 header/preamble lines even on wide files)
+    sample_cap = min(len(raw_bytes), 512 * 1024)
+    sample = raw_bytes[:sample_cap]
+    if encoding == "utf-16" and len(sample) % 2 == 1:
+        sample = sample[:-1]
+    text = sample.decode(encoding, errors="replace" if sample_cap < len(raw_bytes) else "strict")
+    return text.splitlines()[:max_lines]
 
 
 def serialize_scalar(val: Any) -> Any:
@@ -785,8 +1189,11 @@ def _ingest_delimited_bytes(
     inner_filename: str,
     delimiter_override: Optional[str] = None,
     type_overrides: Optional[Mapping[str, ColumnType]] = None,
+    skip_rows: int = 0,
+    header_anchor: Optional[str] = None,
+    auto_detect_header: bool = False,
 ) -> IngestResult:
-    """Parse delimited bytes (CSV/TSV/TXT) preserving exact v1 semantics + v2 overrides."""
+    """Parse delimited bytes (CSV/TSV/TXT) preserving exact v1 semantics + v2/v3 header skipping."""
     if len(raw_bytes) > MAX_FILE_SIZE_BYTES:
         max_mb = MAX_FILE_SIZE_BYTES // (1024 * 1024)
         raise FileTooLargeError(
@@ -796,23 +1203,51 @@ def _ingest_delimited_bytes(
     if not raw_bytes:
         raise IngestError("Uploaded file is empty.")
 
+    validated_skip = _validate_skip_rows(skip_rows)
+    validated_anchor = _validate_header_anchor(header_anchor)
+
     encoding = detect_encoding(raw_bytes)
+    delim_override_resolved = _resolve_delimiter_override(delimiter_override)
+
+    detected_skip = 0
+    resolved_skip = validated_skip
+    if validated_anchor is not None or auto_detect_header:
+        scan_lines = _extract_prefix_lines_for_scan(raw_bytes, encoding, MAX_HEADER_SCAN_LINES)
+        detected_skip = detect_header_skip_rows_from_lines(
+            scan_lines,
+            delimiter_hint=delim_override_resolved,
+        )
+        if validated_anchor is not None:
+            resolved_skip = _find_anchor_row_in_lines(scan_lines, validated_anchor)
+        elif validated_skip == 0 and auto_detect_header:
+            resolved_skip = detected_skip
+
+    body_bytes, body_encoding, preamble_lines = _slice_delimited_bytes_after_skip(
+        raw_bytes, encoding, resolved_skip
+    )
+
     delimiter = detect_delimiter(
-        raw_bytes,
-        encoding,
+        body_bytes,
+        body_encoding,
         inner_filename,
         delimiter_override=delimiter_override,
     )
 
-    raw_headers = _read_raw_header(raw_bytes, encoding, delimiter)
+    instrument_meta = (
+        _parse_instrument_meta_lines(preamble_lines, delimiter=delimiter)
+        if preamble_lines
+        else {}
+    )
+
+    raw_headers = _read_raw_header(body_bytes, body_encoding, delimiter)
 
     df: Optional[pd.DataFrame] = None
-    if encoding in ("utf-8", "utf-8-sig", "latin-1") and len(raw_bytes) >= 4096:
+    if body_encoding in ("utf-8", "utf-8-sig", "latin-1") and len(body_bytes) >= 4096:
         try:
             df = pd.read_csv(
-                io.BytesIO(raw_bytes),
+                io.BytesIO(body_bytes),
                 sep=delimiter,
-                encoding=encoding,
+                encoding=body_encoding,
                 dtype=str,
                 keep_default_na=False,
                 na_values=MISSING_TOKENS,
@@ -824,9 +1259,9 @@ def _ingest_delimited_bytes(
     if df is None:
         try:
             df = pd.read_csv(
-                io.BytesIO(raw_bytes),
+                io.BytesIO(body_bytes),
                 sep=delimiter,
-                encoding=encoding,
+                encoding=body_encoding,
                 dtype=str,
                 keep_default_na=False,
                 na_values=MISSING_TOKENS,
@@ -839,6 +1274,12 @@ def _ingest_delimited_bytes(
 
     actual_headers = [str(col) for col in df.columns]
     warnings_list = _collect_header_rename_warnings(raw_headers, actual_headers)
+    if resolved_skip > 0:
+        anchor_note = f" (anchor {validated_anchor!r})" if validated_anchor else ""
+        meta_note = f"; captured {len(instrument_meta)} instrument metadata field(s)" if instrument_meta else ""
+        warnings_list.append(
+            f"Skipped {resolved_skip:,} preamble row(s) before table header{anchor_note}{meta_note}."
+        )
 
     df, columns_meta, column_types, numeric_columns, schema_warnings, applied_overrides = (
         infer_dataframe_schema(
@@ -868,6 +1309,10 @@ def _ingest_delimited_bytes(
         sheet_name=None,
         sheets=[],
         type_overrides=applied_overrides,
+        instrument_meta=instrument_meta,
+        skip_rows=resolved_skip,
+        header_anchor=validated_anchor,
+        detected_skip_rows=detected_skip,
     )
 
 
@@ -877,8 +1322,14 @@ def _ingest_xlsx_source(
     *,
     sheet_name: Optional[str] = None,
     type_overrides: Optional[Mapping[str, ColumnType]] = None,
+    skip_rows: int = 0,
+    header_anchor: Optional[str] = None,
+    auto_detect_header: bool = False,
 ) -> IngestResult:
     """Ingest an Excel .xlsx workbook via openpyxl without coercing text gene symbols to dates."""
+    validated_skip = _validate_skip_rows(skip_rows)
+    validated_anchor = _validate_header_anchor(header_anchor)
+
     try:
         wb = openpyxl.load_workbook(source, read_only=True, data_only=True)
     except (zipfile.BadZipFile, InvalidFileException, KeyError, ValueError, OSError, EOFError) as exc:
@@ -915,9 +1366,27 @@ def _ingest_xlsx_source(
     finally:
         wb.close()
 
-    # Locate the first non-empty header row
+    detected_skip = 0
+    resolved_skip = validated_skip
+    if validated_anchor is not None or auto_detect_header:
+        detected_skip = detect_header_skip_rows_from_xlsx_rows(raw_rows)
+        if validated_anchor is not None:
+            resolved_skip = _find_anchor_row_in_xlsx_rows(raw_rows, validated_anchor)
+        elif validated_skip == 0 and auto_detect_header:
+            resolved_skip = detected_skip
+
+    if resolved_skip > 0 and resolved_skip >= len(raw_rows):
+        raise IngestError(
+            f"Cannot skip {resolved_skip} row(s): worksheet '{selected_sheet}' only contains {len(raw_rows)} row(s)."
+        )
+
+    preamble_rows = raw_rows[:resolved_skip]
+    instrument_meta = _parse_instrument_meta_rows(preamble_rows) if preamble_rows else {}
+    remaining_rows = raw_rows[resolved_skip:]
+
+    # Locate the first non-empty header row after preamble
     header_idx: Optional[int] = None
-    for idx, row in enumerate(raw_rows):
+    for idx, row in enumerate(remaining_rows):
         if any(cell is not None and str(cell).strip() != "" for cell in row):
             header_idx = idx
             break
@@ -927,8 +1396,8 @@ def _ingest_xlsx_source(
             f"Worksheet '{selected_sheet}' in '{filename}' is empty or contains no header row."
         )
 
-    header_tuple = raw_rows[header_idx]
-    data_rows = raw_rows[header_idx + 1 :]
+    header_tuple = remaining_rows[header_idx]
+    data_rows = remaining_rows[header_idx + 1 :]
 
     # Trim trailing completely empty rows that Excel sometimes includes in sheet dimensions
     while data_rows and all(cell is None or cell == "" for cell in data_rows[-1]):
@@ -959,6 +1428,12 @@ def _ingest_xlsx_source(
         for i in range(n_cols)
     ]
     final_headers, warnings_list = _disambiguate_headers(raw_headers)
+    if resolved_skip > 0:
+        anchor_note = f" (anchor {validated_anchor!r})" if validated_anchor else ""
+        meta_note = f"; captured {len(instrument_meta)} instrument metadata field(s)" if instrument_meta else ""
+        warnings_list.append(
+            f"Skipped {resolved_skip:,} preamble row(s) before worksheet header{anchor_note}{meta_note}."
+        )
 
     # Transpose rows into per-column lists for vectorized type inference
     col_buckets: list[list[Any]] = [[] for _ in range(n_cols)]
@@ -997,6 +1472,10 @@ def _ingest_xlsx_source(
         sheet_name=selected_sheet,
         sheets=sheets,
         type_overrides=applied_overrides,
+        instrument_meta=instrument_meta,
+        skip_rows=resolved_skip,
+        header_anchor=validated_anchor,
+        detected_skip_rows=detected_skip,
     )
 
 
@@ -1216,6 +1695,9 @@ def ingest_bytes(
     *,
     sheet_name: Optional[str] = None,
     type_overrides: Optional[Mapping[str, ColumnType]] = None,
+    skip_rows: int = 0,
+    header_anchor: Optional[str] = None,
+    auto_detect_header: bool = False,
 ) -> IngestResult:
     """Ingest raw file bytes (delimited, Excel, Parquet, JSON, gzip) into a typed IngestResult."""
     if len(raw_bytes) > MAX_FILE_SIZE_BYTES:
@@ -1235,6 +1717,9 @@ def ingest_bytes(
             filename,
             sheet_name=sheet_name,
             type_overrides=type_overrides,
+            skip_rows=skip_rows,
+            header_anchor=header_anchor,
+            auto_detect_header=auto_detect_header,
         )
     if source_format == "parquet":
         return _ingest_parquet_source(
@@ -1267,6 +1752,9 @@ def ingest_bytes(
             inner_filename=inner_name,
             delimiter_override=delimiter_override,
             type_overrides=type_overrides,
+            skip_rows=skip_rows,
+            header_anchor=header_anchor,
+            auto_detect_header=auto_detect_header,
         )
 
     return _ingest_delimited_bytes(
@@ -1276,6 +1764,9 @@ def ingest_bytes(
         inner_filename=filename,
         delimiter_override=delimiter_override,
         type_overrides=type_overrides,
+        skip_rows=skip_rows,
+        header_anchor=header_anchor,
+        auto_detect_header=auto_detect_header,
     )
 
 
@@ -1285,6 +1776,10 @@ def ingest_file(
     delimiter_override: Optional[str] = None,
     sheet_name: Optional[str] = None,
     type_overrides: Optional[Mapping[str, ColumnType]] = None,
+    *,
+    skip_rows: int = 0,
+    header_anchor: Optional[str] = None,
+    auto_detect_header: bool = False,
 ) -> IngestResult:
     """Ingest a file from disk (supports CSV/TSV/TXT, XLSX, Parquet, JSON/NDJSON, and .gz)."""
     file_path = Path(path)
@@ -1308,6 +1803,9 @@ def ingest_file(
             filename,
             sheet_name=sheet_name,
             type_overrides=type_overrides,
+            skip_rows=skip_rows,
+            header_anchor=header_anchor,
+            auto_detect_header=auto_detect_header,
         )
     if source_format == "parquet":
         return _ingest_parquet_source(
@@ -1340,6 +1838,9 @@ def ingest_file(
             inner_filename=inner_name,
             delimiter_override=delimiter_override,
             type_overrides=type_overrides,
+            skip_rows=skip_rows,
+            header_anchor=header_anchor,
+            auto_detect_header=auto_detect_header,
         )
 
     return _ingest_delimited_bytes(
@@ -1349,6 +1850,9 @@ def ingest_file(
         inner_filename=filename,
         delimiter_override=delimiter_override,
         type_overrides=type_overrides,
+        skip_rows=skip_rows,
+        header_anchor=header_anchor,
+        auto_detect_header=auto_detect_header,
     )
 
 
@@ -1359,6 +1863,10 @@ def preview_file(
     sheet_name: Optional[str] = None,
     type_overrides: Optional[Mapping[str, ColumnType]] = None,
     preview_limit: int = 20,
+    *,
+    skip_rows: int = 0,
+    header_anchor: Optional[str] = None,
+    auto_detect_header: bool = False,
 ) -> ImportPreviewResponse:
     """Inspect a file and return schema metadata, sheet names, warnings, and first N rows."""
     if (
@@ -1377,12 +1885,25 @@ def preview_file(
         delimiter_override=delimiter_override,
         sheet_name=sheet_name,
         type_overrides=type_overrides,
+        skip_rows=skip_rows,
+        header_anchor=header_anchor,
+        auto_detect_header=auto_detect_header,
     )
     head_df = res.df.iloc[:preview_limit]
     preview_rows = [
         [serialize_scalar(val) for val in row]
         for row in head_df.itertuples(index=False, name=None)
     ]
+
+    extra_kwargs: dict[str, Any] = {}
+    if "instrument_meta" in ImportPreviewResponse.model_fields:
+        extra_kwargs["instrument_meta"] = dict(res.instrument_meta)
+    if "skip_rows" in ImportPreviewResponse.model_fields:
+        extra_kwargs["skip_rows"] = int(res.skip_rows)
+    if "detected_skip_rows" in ImportPreviewResponse.model_fields:
+        extra_kwargs["detected_skip_rows"] = int(res.detected_skip_rows)
+    if "header_anchor" in ImportPreviewResponse.model_fields:
+        extra_kwargs["header_anchor"] = res.header_anchor
 
     return ImportPreviewResponse(
         filename=res.filename,
@@ -1396,4 +1917,62 @@ def preview_file(
         columns=list(res.columns),
         preview_rows=preview_rows,
         warnings=list(res.warnings),
+        **extra_kwargs,
     )
+
+
+def preview_file_v3(
+    path: Path | str,
+    filename: str,
+    delimiter_override: Optional[str] = None,
+    sheet_name: Optional[str] = None,
+    type_overrides: Optional[Mapping[str, ColumnType]] = None,
+    preview_limit: int = 20,
+    *,
+    skip_rows: int = 0,
+    header_anchor: Optional[str] = None,
+    auto_detect_header: bool = True,
+) -> dict[str, Any]:
+    """Extended v3 preview dict always including smart-header detection and instrument_meta."""
+    if (
+        isinstance(preview_limit, bool)
+        or not isinstance(preview_limit, int)
+        or preview_limit < 0
+        or preview_limit > 500
+    ):
+        raise IngestError(
+            f"Invalid preview_limit {preview_limit!r}: must be an integer between 0 and 500."
+        )
+
+    res = ingest_file(
+        path,
+        filename=filename,
+        delimiter_override=delimiter_override,
+        sheet_name=sheet_name,
+        type_overrides=type_overrides,
+        skip_rows=skip_rows,
+        header_anchor=header_anchor,
+        auto_detect_header=auto_detect_header,
+    )
+    head_df = res.df.iloc[:preview_limit]
+    preview_rows = [
+        [serialize_scalar(val) for val in row]
+        for row in head_df.itertuples(index=False, name=None)
+    ]
+    return {
+        "filename": res.filename,
+        "format": res.source_format,
+        "encoding": res.encoding,
+        "delimiter": res.delimiter,
+        "sheets": list(res.sheets),
+        "selected_sheet": res.sheet_name,
+        "total_rows": int(len(res.df)),
+        "total_columns": len(res.columns),
+        "columns": [c.model_dump() for c in res.columns],
+        "preview_rows": preview_rows,
+        "warnings": list(res.warnings),
+        "instrument_meta": dict(res.instrument_meta),
+        "skip_rows": int(res.skip_rows),
+        "detected_skip_rows": int(res.detected_skip_rows),
+        "header_anchor": res.header_anchor,
+    }
