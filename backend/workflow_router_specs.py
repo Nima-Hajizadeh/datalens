@@ -45,10 +45,24 @@ from backend.dashboard import (
 from backend.filters import FilterError, apply_filter_state, paginate_dataframe_with_indices
 from backend.ingest import MISSING_TOKENS, FileTooLargeError, IngestError, infer_dataframe_schema
 from backend.models import (
+    BatchCodeRequest,
+    BatchPlotCodeRequest,
+    BatchPlotPlanRequest,
+    BatchPlotSpecRequest,
+    BatchPreflightRequest,
+    BatchRecipeExportRequest,
+    BatchRunDatasetsRequest,
+    BatchSessionCreateRequest,
+    BatchSessionDatasetRequest,
     ColumnType,
+    DashboardCodeRequest,
+    DashboardHtmlExportRequest,
+    DashboardKpiRequest,
+    ExtractTokensPreviewRequest,
     FilterState,
     ImportPreviewResponse,
     QueryResponse,
+    StepDiffRequest,
 )
 from backend.plots import PlotError
 from backend.reports import ReportError
@@ -71,167 +85,12 @@ _V3_STEP_OPS: frozenset[str] = frozenset(
 
 
 # ---------------------------------------------------------------------------
-# 1. Pydantic v2 Request & Response Models (Ready for backend/models.py)
+# 1. Backward-Compatible Aliases (Canonical Models Live in backend/models.py)
 # ---------------------------------------------------------------------------
 
-
-class V3FilterState(FilterState):
-    """Backward-compatible FilterState extension supporting exact irregular-lasso row_indices (V3-23).
-
-    Typed as ``list[Any]`` (validated strictly by ``backend.filters.validate_filter_state``) so
-    Pydantic does not silently coerce ``bool`` (``True`` -> ``1``) before strict FilterError validation.
-    """
-
-    row_indices: Optional[list[Any]] = None
-
-
-class V3QueryResponse(QueryResponse):
-    """Backward-compatible QueryResponse extension carrying canonical stored.df row_indices (V3-23)."""
-
-    row_indices: list[int] = Field(default_factory=list)
-
-
-class V3ImportPreviewResponse(ImportPreviewResponse):
-    """Backward-compatible ImportPreviewResponse extension for smart header skipping (V3-35)."""
-
-    instrument_meta: dict[str, str] = Field(default_factory=dict)
-    skip_rows: int = 0
-    detected_skip_rows: int = 0
-    header_anchor: Optional[str] = None
-
-
-class ExtractTokensPreviewRequest(BaseModel):
-    """Preview delimiter or named-regex token extraction over sample strings (V3-37)."""
-
-    samples: list[str] = Field(default_factory=list)
-    mode: Literal["delimiter", "regex"] = "delimiter"
-    delimiter: str = "_"
-    fields: list[Optional[str]] = Field(default_factory=list)
-    pattern: Optional[str] = None
-    strip_extension: bool = False
-
-
-class StepDiffRequest(BaseModel):
-    """Request before-vs-after step diff & group imbalance audit (V3-38)."""
-
-    max_sample_rows: int = 10
-
-
-class BatchRecipeExportRequest(BaseModel):
-    """Export a v3 pipeline recipe (transforms + filter_state + optional stats_spec + aliases) (V3-21)."""
-
-    dataset_id: str
-    filter_state: Optional[V3FilterState] = None
-    stats_spec: Optional[dict[str, Any]] = None
-    name: Optional[str] = None
-    column_aliases: dict[str, str] = Field(default_factory=dict)
-    filename_metadata: Optional[dict[str, Any]] = None
-    ingest_options: Optional[dict[str, Any]] = None
-
-
-class BatchPreflightRequest(BaseModel):
-    """Audit N file schemas against recipe requirements and suggest column aliases (V3-36)."""
-
-    recipe: dict[str, Any]
-    file_schemas: list[dict[str, Any]]
-
-
-class BatchSessionCreateRequest(BaseModel):
-    """Create a streaming per-file batch pipeline session (V3-21)."""
-
-    recipe: dict[str, Any]
-    options: dict[str, Any] = Field(default_factory=dict)
-
-
-class BatchSessionDatasetRequest(BaseModel):
-    """Add an active workspace dataset to an open batch session (V3-21)."""
-
-    dataset_id: str
-
-
-class BatchRunDatasetsRequest(BaseModel):
-    """One-shot batch pipeline execution across N workspace datasets (V3-21)."""
-
-    dataset_ids: list[str]
-    recipe: dict[str, Any]
-    options: dict[str, Any] = Field(default_factory=dict)
-
-
-class BatchCodeRequest(BaseModel):
-    """Generate standalone CLI batch pipeline Python script (V3-21)."""
-
-    recipe: dict[str, Any]
-    filenames: list[str] = Field(default_factory=list)
-    options: dict[str, Any] = Field(default_factory=dict)
-
-
-class BatchPlotPlanRequest(BaseModel):
-    """Plan a multi-figure batch export across groups, columns, or datasets (V3-22)."""
-
-    mode: Literal["by_group", "by_column", "by_dataset"]
-    chart_type: str = "scatter"
-    dataset_id: Optional[str] = None
-    dataset_ids: Optional[list[str]] = None
-    filter_state: V3FilterState = Field(default_factory=V3FilterState)
-    base_params: dict[str, Any] = Field(default_factory=dict)
-    group_col: Optional[str] = None
-    selected_groups: Optional[list[str]] = None
-    target_role: Literal["y", "x", "column"] = "y"
-    target_columns: Optional[list[str]] = None
-    formats: list[Literal["svg", "png"]] = Field(default_factory=lambda: ["svg"])
-    dpi: Literal[300, 600] = 300
-    journal_preset: Optional[str] = None
-    pub_mode: bool = False
-    lock_axes: bool = False
-    title_template: str = "{key}"
-    filename_template: str = "{index:03d}_{safe_key}"
-
-
-class BatchPlotSpecRequest(BaseModel):
-    """Generate one Plotly figure spec for a single item in a Batch Figure plan (V3-22)."""
-
-    dataset_id: str
-    filter_state: V3FilterState = Field(default_factory=V3FilterState)
-    chart_type: str = "scatter"
-    params: dict[str, Any] = Field(default_factory=dict)
-    group_col: Optional[str] = None
-    group_value: Optional[str] = None
-    locked_ranges: Optional[dict[str, list[float]]] = None
-
-
-class BatchPlotCodeRequest(BaseModel):
-    """Generate standalone reproducible Python batch figure plotting script (V3-22)."""
-
-    plan: dict[str, Any]
-    filter_state: Optional[V3FilterState] = None
-    source_filename: str = "dataset.csv"
-
-
-class DashboardKpiRequest(BaseModel):
-    """Batch-evaluate KPI widgets over an active dataset slice (V3-26)."""
-
-    dataset_id: str
-    filter_state: V3FilterState = Field(default_factory=V3FilterState)
-    widgets: list[dict[str, Any]] = Field(default_factory=list)
-
-
-class DashboardHtmlExportRequest(BaseModel):
-    """Export a 100% self-contained offline HTML5 Interactive Dashboard (V3-26)."""
-
-    dashboard: dict[str, Any]
-    dataset_id: Optional[str] = None
-    filter_state: Optional[V3FilterState] = None
-    widget_renders: dict[str, dict[str, Any]] = Field(default_factory=dict)
-    interactive_plotly: bool = False
-    title: Optional[str] = None
-
-
-class DashboardCodeRequest(BaseModel):
-    """Export combined standalone reproducible Python script for an entire Dashboard (V3-26)."""
-
-    dashboard: dict[str, Any]
-    dataset_id: str
-    filter_state: Optional[V3FilterState] = None
+V3FilterState = FilterState
+V3QueryResponse = QueryResponse
+V3ImportPreviewResponse = ImportPreviewResponse
 
 
 # ---------------------------------------------------------------------------

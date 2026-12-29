@@ -264,6 +264,14 @@ def _render_filter_search_sort_lines(
 
     lines.append("")
 
+    row_indices = getattr(filter_state, "row_indices", None)
+    if row_indices is not None:
+        clean_ids = [int(i) for i in row_indices]
+        lines.append(f"# Exact irregular-lasso row_indices filter ({len(clean_ids):,} selected row(s))")
+        lines.append(f"LASSO_ROW_INDICES = {clean_ids!r}")
+        lines.append("df_filtered = df_filtered.loc[df_filtered.index.isin(set(LASSO_ROW_INDICES))].copy()")
+        lines.append("")
+
     if filter_state.sort:
         by_cols = [spec.column for spec in filter_state.sort]
         asc_flags = [spec.dir == "asc" for spec in filter_state.sort]
@@ -1027,22 +1035,47 @@ def build_v2_pipeline_sections(
             stored.original_df.copy(deep=False),
             type_overrides=orig_ov or None,
         )
-        load_lines, load_imps = _render_load_single_source(
-            target_var="df",
-            filename=stored.filename,
-            source_format=stored.source_format,
-            encoding=stored.encoding,
-            delimiter=stored.delimiter,
-            sheet_name=stored.sheet_name,
-            numeric_columns=orig_nums,
-            type_overrides=orig_ov,
-            need_str_helper=need_str_helper,
-        )
-        extra_imports.update(load_imps)
+        stored_skip = int(getattr(stored, "skip_rows", 0) or 0)
+        stored_anchor = getattr(stored, "header_anchor", None)
+        if stored_skip > 0 or stored_anchor:
+            from backend.workflow_router_specs import render_v3_ingest_header_skip_lines
+
+            if stored.source_format.endswith(".gz"):
+                extra_imports.add("gzip")
+            load_lines = render_v3_ingest_header_skip_lines(
+                stored.filename,
+                stored.source_format,
+                stored.encoding,
+                stored.delimiter,
+                skip_rows=stored_skip,
+                header_anchor=stored_anchor,
+                sheet_name=stored.sheet_name,
+                target_var="df",
+            )
+            if orig_nums:
+                load_lines.append(f"for _col in {list(orig_nums)!r}:")
+                load_lines.append("    if _col in df.columns:")
+                load_lines.append("        df[_col] = pd.to_numeric(df[_col], errors='coerce')")
+        else:
+            load_lines, load_imps = _render_load_single_source(
+                target_var="df",
+                filename=stored.filename,
+                source_format=stored.source_format,
+                encoding=stored.encoding,
+                delimiter=stored.delimiter,
+                sheet_name=stored.sheet_name,
+                numeric_columns=orig_nums,
+                type_overrides=orig_ov,
+                need_str_helper=need_str_helper,
+            )
+            extra_imports.update(load_imps)
 
     # 2. Non-destructive transforms section (track schema step-by-step for exact parity)
     transform_lines: list[str] = []
     if active_steps:
+        from backend.transforms import render_v3_transform_step_code
+
+        _v3_ops = frozenset({"unpivot", "unpivot_plate_grid", "extract_tokens", "tag_selection"})
         base_ov = {
             k: v
             for k, v in stored.type_overrides.items()
@@ -1054,9 +1087,16 @@ def build_v2_pipeline_sections(
         )
         cur_explicit = dict(base_ov)
         for idx, step in enumerate(active_steps, start=1):
-            step_code, step_imps = _render_transform_step_code(
-                idx, step, cur_df, cur_types, need_str_helper
-            )
+            if step.op in _v3_ops or (
+                step.op == "biotech_preset" and str(step.params.get("preset", "")) == "arcsinh"
+            ):
+                step_code, step_imps = render_v3_transform_step_code(
+                    idx, step, cur_df, cur_types, need_str_helper
+                )
+            else:
+                step_code, step_imps = _render_transform_step_code(
+                    idx, step, cur_df, cur_types, need_str_helper
+                )
             extra_imports.update(step_imps)
             transform_lines.extend(step_code)
             transform_lines.append("")
@@ -1103,12 +1143,11 @@ def build_v2_pipeline_sections(
         "import numpy as np",
         "import pandas as pd",
     ]
-    if "gzip" in extra_imports:
-        setup_lines.append("import gzip")
-    if "json" in extra_imports:
-        setup_lines.append("import json")
-    if "scipy.stats" in extra_imports:
-        setup_lines.append("from scipy import stats")
+    for imp in sorted(extra_imports):
+        if imp == "scipy.stats":
+            setup_lines.append("from scipy import stats")
+        else:
+            setup_lines.append(f"import {imp}")
     setup_lines.append("")
     setup_lines.append(f"MISSING_TOKENS = {MISSING_TOKENS!r}")
     if need_str_helper[0]:

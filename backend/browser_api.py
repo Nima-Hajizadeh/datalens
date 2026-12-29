@@ -20,6 +20,7 @@ from urllib.parse import unquote
 import pandas as pd
 from pydantic import BaseModel, Field, ValidationError
 
+from backend.batch import BatchError, BatchLimitError, BatchNotFoundError, BatchSessionStore
 from backend.bio.common import BioAssayError
 from backend.bio.router_specs import (
     BIO_ENDPOINT_PATHS,
@@ -27,6 +28,7 @@ from backend.bio.router_specs import (
     dispatch_bio_analysis,
 )
 from backend.codegen import generate_pandas_code, generate_v2_script
+from backend.dashboard import DashboardError
 from backend.filters import (
     FilterError,
     apply_filter_state,
@@ -88,6 +90,7 @@ from backend.transforms import (
     rollback_to_step,
     undo_step,
 )
+from backend.workflow_router_specs import dispatch_workflow_request
 
 # Browser/WebAssembly practical cap: 100 MB per uploaded file (32-bit WASM linear heap).
 BROWSER_MAX_FILE_SIZE_BYTES: int = 100 * 1024 * 1024
@@ -100,6 +103,7 @@ _DELIMITED_FORMATS = frozenset({"csv", "tsv", "txt", "delimited"})
 _BIO_PATH_TO_TYPE: dict[str, str] = {path: key for key, path in BIO_ENDPOINT_PATHS.items()}
 
 store: DatasetStore = DatasetStore()
+batch_store: BatchSessionStore = BatchSessionStore()
 
 
 # ---------------------------------------------------------------------------
@@ -275,6 +279,9 @@ def _stored_to_upload_response(stored: StoredDataset) -> UploadResponse:
         sheets=list(stored.sheets),
         type_overrides=dict(stored.type_overrides),
         step_count=len(stored.steps),
+        instrument_meta=dict(getattr(stored, "instrument_meta", None) or {}),
+        skip_rows=int(getattr(stored, "skip_rows", 0) or 0),
+        header_anchor=getattr(stored, "header_anchor", None),
     )
 
 
@@ -299,6 +306,9 @@ def _should_use_v1_codegen(stored: StoredDataset, req: CodegenV2Request) -> bool
         and stored.source_format in _DELIMITED_FORMATS
         and not stored.type_overrides
         and stored.derived_from is None
+        and int(getattr(stored, "skip_rows", 0) or 0) == 0
+        and getattr(stored, "header_anchor", None) is None
+        and getattr(req.filter_state, "row_indices", None) is None
         and req.stats_spec is None
         and req.plot_spec is None
         and req.bio_spec is None
@@ -370,6 +380,7 @@ def dispatch(
     file_bytes: Optional[bytes] = None,
     form_fields: Optional[dict[str, Any]] = None,
     active_store: Optional[DatasetStore] = None,
+    active_batch_store: Optional[BatchSessionStore] = None,
 ) -> dict[str, Any]:
     """Dispatch a virtual HTTP request against the real DataLens Python backend.
 
@@ -379,6 +390,7 @@ def dispatch(
     m = (method or "GET").upper()
     clean_path = (path or "").split("?", 1)[0].rstrip("/") or "/"
     ds_store = store if active_store is None else active_store
+    b_store = batch_store if active_batch_store is None else active_batch_store
     fields = form_fields or {}
 
     try:
@@ -395,6 +407,13 @@ def dispatch(
                 sheet_name = None
             parsed_overrides = _parse_type_overrides_form(fields.get("type_overrides"))
             pinned = _parse_bool_form(fields.get("pinned", False))
+            raw_skip = fields.get("skip_rows", 0)
+            try:
+                skip_rows = int(raw_skip) if raw_skip not in (None, "") else 0
+            except (TypeError, ValueError) as exc:
+                raise IngestError("skip_rows must be a non-negative integer.") from exc
+            header_anchor = fields.get("header_anchor") or None
+            auto_detect_header = _parse_bool_form(fields.get("auto_detect_header", False))
 
             tmp_path: Optional[Path] = None
             try:
@@ -409,6 +428,9 @@ def dispatch(
                     delimiter_override=delimiter,
                     sheet_name=sheet_name,
                     type_overrides=parsed_overrides,
+                    skip_rows=skip_rows,
+                    header_anchor=header_anchor,
+                    auto_detect_header=auto_detect_header,
                 )
             finally:
                 if tmp_path is not None:
@@ -433,6 +455,13 @@ def dispatch(
                 preview_limit = int(raw_limit) if raw_limit not in (None, "") else 20
             except (TypeError, ValueError) as exc:
                 raise IngestError("preview_limit must be an integer between 0 and 500.") from exc
+            raw_skip = fields.get("skip_rows", 0)
+            try:
+                skip_rows = int(raw_skip) if raw_skip not in (None, "") else 0
+            except (TypeError, ValueError) as exc:
+                raise IngestError("skip_rows must be a non-negative integer.") from exc
+            header_anchor = fields.get("header_anchor") or None
+            auto_detect_header = _parse_bool_form(fields.get("auto_detect_header", False))
 
             tmp_path = None
             try:
@@ -448,6 +477,9 @@ def dispatch(
                     sheet_name=sheet_name,
                     type_overrides=parsed_overrides,
                     preview_limit=preview_limit,
+                    skip_rows=skip_rows,
+                    header_anchor=header_anchor,
+                    auto_detect_header=auto_detect_header,
                 )
             finally:
                 if tmp_path is not None:
@@ -867,13 +899,27 @@ def dispatch(
                 stored, history, warns = delete_step(ds_store, dataset_id, step_index)
                 return _json_resp(200, _build_transform_response(stored, history, warns))
 
+        # ---- DataLens v3 Workflow, Batch Pipeline & Dashboard Endpoints ----
+        wf_resp = dispatch_workflow_request(
+            m,
+            clean_path,
+            body_text=body_text,
+            file_bytes=file_bytes,
+            form_fields=fields,
+            dataset_store=ds_store,
+            batch_store=b_store,
+            runtime="online",
+        )
+        if wf_resp is not None:
+            return wf_resp
+
         return _json_resp(404, {"detail": f"Unknown API endpoint: {m} {clean_path}"})
 
     except ValidationError as exc:
         return _json_resp(400, {"detail": _format_validation_error(exc)})
-    except DatasetNotFoundError as exc:
+    except (DatasetNotFoundError, BatchNotFoundError) as exc:
         return _json_resp(404, {"detail": str(exc)})
-    except FileTooLargeError as exc:
+    except (FileTooLargeError, BatchLimitError) as exc:
         return _json_resp(413, {"detail": str(exc)})
     except (
         IngestError,
@@ -883,6 +929,8 @@ def dispatch(
         PlotError,
         ReportError,
         BioAssayError,
+        BatchError,
+        DashboardError,
         ValueError,
     ) as exc:
         return _json_resp(400, {"detail": str(exc)})

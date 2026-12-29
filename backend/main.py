@@ -17,6 +17,19 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from backend.batch import (
+    BatchError,
+    BatchLimitError,
+    BatchNotFoundError,
+    BatchSessionStore,
+    build_batch_plot_spec,
+    export_pipeline_recipe,
+    generate_batch_pipeline_script,
+    generate_batch_plot_script,
+    plan_batch_plots,
+    preflight_batch_schemas,
+    run_batch_on_datasets,
+)
 from backend.bio.common import BioAssayError
 from backend.bio.router_specs import (
     BIO_ENDPOINT_PATHS,
@@ -24,6 +37,12 @@ from backend.bio.router_specs import (
     dispatch_bio_analysis,
 )
 from backend.codegen import generate_pandas_code, generate_v2_script
+from backend.dashboard import (
+    DashboardError,
+    build_dashboard_html,
+    evaluate_dashboard_kpis,
+    generate_dashboard_python_script,
+)
 from backend.filters import (
     FilterError,
     apply_filter_state,
@@ -44,16 +63,29 @@ from backend.ingest import (
     stream_upload_to_tempfile,
 )
 from backend.models import (
+    BatchCodeRequest,
+    BatchPlotCodeRequest,
+    BatchPlotPlanRequest,
+    BatchPlotSpecRequest,
+    BatchPreflightRequest,
+    BatchRecipeExportRequest,
+    BatchRunDatasetsRequest,
+    BatchSessionCreateRequest,
+    BatchSessionDatasetRequest,
     CodegenRequest,
     CodegenResponse,
     CodegenV2Request,
     ColumnStatsRequest,
     ColumnStatsResponse,
     ColumnType,
+    DashboardCodeRequest,
+    DashboardHtmlExportRequest,
+    DashboardKpiRequest,
     DatasetSummary,
     DeleteResponse,
     ExportFormat,
     ExportRequest,
+    ExtractTokensPreviewRequest,
     FilterState,
     ImportPreviewResponse,
     NotebookExportRequest,
@@ -62,6 +94,7 @@ from backend.models import (
     QueryRequest,
     QueryResponse,
     ReportExportRequest,
+    StepDiffRequest,
     StepHistoryEntry,
     UploadResponse,
 )
@@ -80,12 +113,14 @@ from backend.transforms import (
     TransformError,
     apply_new_step,
     apply_recipe,
+    compute_step_diff,
     concat_datasets,
     delete_step,
     export_recipe,
     find_typo_clusters,
     join_datasets,
     materialize_dataset,
+    preview_extract_tokens,
     preview_join,
     redo_step,
     rollback_to_step,
@@ -313,6 +348,9 @@ def _stored_to_upload_response(stored: StoredDataset) -> UploadResponse:
         sheets=list(stored.sheets),
         type_overrides=dict(stored.type_overrides),
         step_count=len(stored.steps),
+        instrument_meta=dict(getattr(stored, "instrument_meta", None) or {}),
+        skip_rows=int(getattr(stored, "skip_rows", 0) or 0),
+        header_anchor=getattr(stored, "header_anchor", None),
     )
 
 
@@ -339,6 +377,9 @@ def _should_use_v1_codegen(stored: StoredDataset, req: CodegenV2Request) -> bool
         and stored.source_format in _DELIMITED_FORMATS
         and not stored.type_overrides
         and stored.derived_from is None
+        and int(getattr(stored, "skip_rows", 0) or 0) == 0
+        and getattr(stored, "header_anchor", None) is None
+        and getattr(req.filter_state, "row_indices", None) is None
         and req.stats_spec is None
         and req.plot_spec is None
         and req.bio_spec is None
@@ -350,11 +391,15 @@ def _should_use_v1_codegen(stored: StoredDataset, req: CodegenV2Request) -> bool
 # ---------------------------------------------------------------------------
 
 
-def create_app(dataset_store: Optional[DatasetStore] = None) -> FastAPI:
-    """Create and configure the DataLens v2 FastAPI application."""
+def create_app(
+    dataset_store: Optional[DatasetStore] = None,
+    batch_store: Optional[BatchSessionStore] = None,
+) -> FastAPI:
+    """Create and configure the DataLens v3 FastAPI application."""
     active_store = store if dataset_store is None else dataset_store
+    active_batch_store = BatchSessionStore() if batch_store is None else batch_store
     cache_lock = threading.RLock()
-    application = FastAPI(title="DataLens", version="2.0.0")
+    application = FastAPI(title="DataLens", version="3.0.0")
 
     def _get_filtered_df(stored: StoredDataset, filter_state: FilterState) -> pd.DataFrame:
         """Return filtered/sorted DataFrame using per-dataset bounded cache safely."""
@@ -404,6 +449,22 @@ def create_app(dataset_store: Optional[DatasetStore] = None) -> FastAPI:
     def handle_bio_assay_error(_request: Request, exc: BioAssayError) -> JSONResponse:
         return JSONResponse(status_code=400, content={"detail": str(exc)})
 
+    @application.exception_handler(BatchError)
+    def handle_batch_error(_request: Request, exc: BatchError) -> JSONResponse:
+        return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+    @application.exception_handler(DashboardError)
+    def handle_dashboard_error(_request: Request, exc: DashboardError) -> JSONResponse:
+        return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+    @application.exception_handler(BatchNotFoundError)
+    def handle_batch_not_found(_request: Request, exc: BatchNotFoundError) -> JSONResponse:
+        return JSONResponse(status_code=404, content={"detail": str(exc)})
+
+    @application.exception_handler(BatchLimitError)
+    def handle_batch_limit(_request: Request, exc: BatchLimitError) -> JSONResponse:
+        return JSONResponse(status_code=413, content={"detail": str(exc)})
+
     @application.exception_handler(DatasetNotFoundError)
     def handle_not_found_error(_request: Request, exc: DatasetNotFoundError) -> JSONResponse:
         return JSONResponse(status_code=404, content={"detail": str(exc)})
@@ -427,9 +488,13 @@ def create_app(dataset_store: Optional[DatasetStore] = None) -> FastAPI:
         sheet_name: Optional[str] = Form(default=None),
         type_overrides: Optional[str] = Form(default=None),
         pinned: bool = Form(default=False),
+        skip_rows: int = Form(default=0),
+        header_anchor: Optional[str] = Form(default=None),
+        auto_detect_header: bool = Form(default=False),
     ) -> UploadResponse:
         filename = file.filename or "upload.csv"
         parsed_overrides = _parse_type_overrides_form(type_overrides)
+        anchor_clean = header_anchor if header_anchor else None
         tmp_path: Optional[Path] = None
         try:
             tmp_path = stream_upload_to_tempfile(
@@ -443,6 +508,9 @@ def create_app(dataset_store: Optional[DatasetStore] = None) -> FastAPI:
                 delimiter_override=delimiter,
                 sheet_name=sheet_name,
                 type_overrides=parsed_overrides,
+                skip_rows=skip_rows,
+                header_anchor=anchor_clean,
+                auto_detect_header=bool(auto_detect_header),
             )
         finally:
             file.file.close()
@@ -459,9 +527,13 @@ def create_app(dataset_store: Optional[DatasetStore] = None) -> FastAPI:
         sheet_name: Optional[str] = Form(default=None),
         type_overrides: Optional[str] = Form(default=None),
         preview_limit: int = Form(default=20),
+        skip_rows: int = Form(default=0),
+        header_anchor: Optional[str] = Form(default=None),
+        auto_detect_header: bool = Form(default=False),
     ) -> ImportPreviewResponse:
         filename = file.filename or "upload.csv"
         parsed_overrides = _parse_type_overrides_form(type_overrides)
+        anchor_clean = header_anchor if header_anchor else None
         tmp_path: Optional[Path] = None
         try:
             tmp_path = stream_upload_to_tempfile(
@@ -476,6 +548,9 @@ def create_app(dataset_store: Optional[DatasetStore] = None) -> FastAPI:
                 sheet_name=sheet_name,
                 type_overrides=parsed_overrides,
                 preview_limit=preview_limit,
+                skip_rows=skip_rows,
+                header_anchor=anchor_clean,
+                auto_detect_header=bool(auto_detect_header),
             )
         finally:
             file.file.close()
@@ -961,6 +1036,192 @@ def create_app(dataset_store: Optional[DatasetStore] = None) -> FastAPI:
     @application.post("/api/project/load")
     def api_project_load(bundle: dict[str, Any] = Body(...)) -> dict[str, Any]:
         return import_project_bundle(active_store, bundle, replace_existing=True)
+
+    # -----------------------------------------------------------------------
+    # DataLens v3 Workflows: Token Preview, Step Diff, Batch Pipelines & Dashboards
+    # -----------------------------------------------------------------------
+
+    def _strict_json_response(payload: Any) -> Response:
+        return Response(
+            content=json.dumps(payload, allow_nan=False).encode("utf-8"),
+            media_type="application/json; charset=utf-8",
+        )
+
+    @application.post("/api/transforms/extract-tokens/preview")
+    def api_extract_tokens_preview(req: ExtractTokensPreviewRequest) -> Response:
+        return _strict_json_response(preview_extract_tokens(req.samples, req.model_dump()))
+
+    @application.post("/api/datasets/{dataset_id}/steps/{step_index}/diff")
+    def api_step_diff(
+        dataset_id: str,
+        step_index: int,
+        req: Optional[StepDiffRequest] = Body(default=None),
+    ) -> Response:
+        active_req = req if req is not None else StepDiffRequest()
+        stored = active_store.get(dataset_id)
+        diff = compute_step_diff(
+            stored.original_df,
+            stored.type_overrides,
+            stored.steps,
+            step_index,
+            max_sample_rows=active_req.max_sample_rows,
+        )
+        return _strict_json_response(diff)
+
+    @application.post("/api/batch/recipe/export")
+    def api_batch_recipe_export(req: BatchRecipeExportRequest) -> Response:
+        stored = active_store.get(req.dataset_id)
+        recipe = export_pipeline_recipe(
+            stored,
+            filter_state=req.filter_state,
+            stats_spec=req.stats_spec,
+            name=req.name,
+            column_aliases=req.column_aliases,
+            filename_metadata=req.filename_metadata,
+            ingest_options=req.ingest_options,
+        )
+        return _strict_json_response(recipe)
+
+    @application.post("/api/batch/preflight")
+    def api_batch_preflight(req: BatchPreflightRequest) -> Response:
+        return _strict_json_response(preflight_batch_schemas(req.recipe, req.file_schemas))
+
+    @application.post("/api/batch/run")
+    def api_batch_run(req: BatchRunDatasetsRequest) -> Response:
+        summary = run_batch_on_datasets(
+            active_batch_store,
+            active_store,
+            req.dataset_ids,
+            req.recipe,
+            req.options,
+            runtime="local",
+        )
+        return _strict_json_response(summary)
+
+    @application.post("/api/batch/code", response_model=CodegenResponse)
+    def api_batch_code(req: BatchCodeRequest) -> CodegenResponse:
+        code = generate_batch_pipeline_script(req.recipe, req.filenames, req.options)
+        return CodegenResponse(code=code)
+
+    @application.post("/api/batch/sessions")
+    def api_batch_session_create(req: BatchSessionCreateRequest) -> Response:
+        return _strict_json_response(
+            active_batch_store.create_session(req.recipe, req.options, runtime="local")
+        )
+
+    @application.post("/api/batch/sessions/{batch_id}/file")
+    def api_batch_session_add_file(
+        batch_id: str,
+        file: UploadFile = File(...),
+    ) -> Response:
+        filename = file.filename or "upload.csv"
+        chunks: list[bytes] = []
+        total = 0
+        try:
+            while True:
+                chunk = file.file.read(UPLOAD_CHUNK_SIZE)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_FILE_SIZE_BYTES:
+                    max_mb = MAX_FILE_SIZE_BYTES // (1024 * 1024)
+                    raise FileTooLargeError(
+                        f"File size ({total:,} bytes) exceeds the {max_mb} MB limit."
+                    )
+                chunks.append(chunk)
+        finally:
+            file.file.close()
+        return _strict_json_response(
+            active_batch_store.add_file_bytes(batch_id, filename, b"".join(chunks))
+        )
+
+    @application.post("/api/batch/sessions/{batch_id}/dataset")
+    def api_batch_session_add_dataset(
+        batch_id: str,
+        req: BatchSessionDatasetRequest,
+    ) -> Response:
+        stored = active_store.get(req.dataset_id)
+        return _strict_json_response(active_batch_store.add_workspace_dataset(batch_id, stored))
+
+    @application.post("/api/batch/sessions/{batch_id}/finalize")
+    def api_batch_session_finalize(batch_id: str) -> Response:
+        return _strict_json_response(
+            active_batch_store.finalize_session(batch_id, store=active_store)
+        )
+
+    @application.get("/api/batch/sessions/{batch_id}/download")
+    def api_batch_session_download(batch_id: str) -> Response:
+        zip_bytes, zip_name = active_batch_store.get_zip_bytes(batch_id)
+        return Response(
+            content=zip_bytes,
+            media_type="application/zip",
+            headers={"Content-Disposition": f'attachment; filename="{zip_name}"'},
+        )
+
+    @application.delete("/api/batch/sessions/{batch_id}")
+    def api_batch_session_delete(batch_id: str) -> Response:
+        active_batch_store.delete_session(batch_id)
+        return _strict_json_response({"deleted": True, "batch_id": batch_id})
+
+    @application.post("/api/batch/plots/plan")
+    def api_batch_plots_plan(req: BatchPlotPlanRequest) -> Response:
+        return _strict_json_response(
+            plan_batch_plots(active_store, req.model_dump(), runtime="local")
+        )
+
+    @application.post("/api/batch/plots/spec", response_model=PlotResponse)
+    def api_batch_plots_spec(req: BatchPlotSpecRequest) -> PlotResponse:
+        return build_batch_plot_spec(active_store, req.model_dump())
+
+    @application.post("/api/batch/plots/code", response_model=CodegenResponse)
+    def api_batch_plots_code(req: BatchPlotCodeRequest) -> CodegenResponse:
+        code = generate_batch_plot_script(
+            req.plan,
+            base_filter_state=req.filter_state,
+            source_filename=req.source_filename,
+        )
+        return CodegenResponse(code=code)
+
+    @application.post("/api/dashboard/kpi")
+    def api_dashboard_kpi(req: DashboardKpiRequest) -> Response:
+        stored = active_store.get(req.dataset_id)
+        df_filt = _get_filtered_df(stored, req.filter_state)
+        kpis = evaluate_dashboard_kpis(
+            df_filt,
+            stored.total_rows,
+            stored.column_types,
+            req.widgets,
+        )
+        return _strict_json_response({"kpis": kpis})
+
+    @application.post("/api/export/dashboard-html")
+    def api_export_dashboard_html(req: DashboardHtmlExportRequest) -> Response:
+        stored = active_store.get(req.dataset_id) if req.dataset_id else None
+        html_doc = build_dashboard_html(
+            req.dashboard,
+            widget_renders=req.widget_renders,
+            stored=stored,
+            filter_state=req.filter_state,
+            interactive_plotly=req.interactive_plotly,
+            title=req.title,
+        )
+        stem = _sanitize_stem(req.title or str(req.dashboard.get("title") or "dashboard"), "dashboard")
+        return Response(
+            content=html_doc.encode("utf-8"),
+            media_type="text/html; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{stem}_dashboard.html"'},
+        )
+
+    @application.post("/api/dashboard/code", response_model=CodegenResponse)
+    def api_dashboard_code(req: DashboardCodeRequest) -> CodegenResponse:
+        stored = active_store.get(req.dataset_id)
+        code = generate_dashboard_python_script(
+            req.dashboard,
+            stored,
+            filter_state=req.filter_state,
+            store=active_store,
+        )
+        return CodegenResponse(code=code)
 
     # Static frontend mount MUST remain last so /api/* routes take precedence
     if FRONTEND_DIR.is_dir():

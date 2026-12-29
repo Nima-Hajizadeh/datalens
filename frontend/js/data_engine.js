@@ -1303,6 +1303,10 @@ export function buildImportPreview(ingested, previewLimit = 20) {
     columns: ingested.columns,
     preview_rows: previewRows,
     warnings: ingested.warnings.slice(),
+    instrument_meta: {},
+    skip_rows: 0,
+    detected_skip_rows: 0,
+    header_anchor: null,
   };
 }
 

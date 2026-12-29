@@ -1330,6 +1330,26 @@ def test_fuzz_all_api_endpoints_zero_http_500s(client: TestClient) -> None:
     for _bio_path in sorted(BIO_ENDPOINT_PATHS.values()):
         json_routes.append(("POST", _bio_path, _bio_path))
 
+    # v3 Workflow JSON-body routes (all 18 workflow routes covered below + in 3C)
+    json_routes.extend(
+        [
+            ("POST", "/api/transforms/extract-tokens/preview", "/api/transforms/extract-tokens/preview"),
+            ("POST", "/api/datasets/{dataset_id}/steps/{step_index}/diff", f"/api/datasets/{ds_id}/steps/1/diff"),
+            ("POST", "/api/batch/recipe/export", "/api/batch/recipe/export"),
+            ("POST", "/api/batch/preflight", "/api/batch/preflight"),
+            ("POST", "/api/batch/run", "/api/batch/run"),
+            ("POST", "/api/batch/code", "/api/batch/code"),
+            ("POST", "/api/batch/sessions", "/api/batch/sessions"),
+            ("POST", "/api/batch/sessions/{batch_id}/dataset", "/api/batch/sessions/no-such-batch/dataset"),
+            ("POST", "/api/batch/plots/plan", "/api/batch/plots/plan"),
+            ("POST", "/api/batch/plots/spec", "/api/batch/plots/spec"),
+            ("POST", "/api/batch/plots/code", "/api/batch/plots/code"),
+            ("POST", "/api/dashboard/kpi", "/api/dashboard/kpi"),
+            ("POST", "/api/export/dashboard-html", "/api/export/dashboard-html"),
+            ("POST", "/api/dashboard/code", "/api/dashboard/code"),
+        ]
+    )
+
     bad_raw_bodies = [
         (b"{malformed json", "application/json"),
         (b"[]", "application/json"),
@@ -1402,6 +1422,23 @@ def test_fuzz_all_api_endpoints_zero_http_500s(client: TestClient) -> None:
     assert _call_raw("GET", "/api/plot/presets", "/api/plot/presets").status_code == 200
     assert _call_raw("GET", "/api/datasets", "/api/datasets").status_code == 200
     assert _call_raw("POST", "/api/sample", "/api/sample").status_code == 200
+    # Non-JSON v3 batch session routes (missing file / unknown batch_id -> clean 400/404)
+    _assert_clean_client_error(
+        _call_raw("POST", "/api/batch/sessions/{batch_id}/file", "/api/batch/sessions/no-such-batch/file", data={}),
+        "batch session file missing upload",
+    )
+    _assert_clean_client_error(
+        _call_raw("POST", "/api/batch/sessions/{batch_id}/finalize", "/api/batch/sessions/no-such-batch/finalize"),
+        "batch session finalize unknown",
+    )
+    _assert_clean_client_error(
+        _call_raw("GET", "/api/batch/sessions/{batch_id}/download", "/api/batch/sessions/no-such-batch/download"),
+        "batch session download unknown",
+    )
+    _assert_clean_client_error(
+        _call_raw("DELETE", "/api/batch/sessions/{batch_id}", "/api/batch/sessions/no-such-batch"),
+        "batch session delete unknown",
+    )
 
     unknown_id = "does-not-exist-000"
     for method, tpl, path in [

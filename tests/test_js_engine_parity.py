@@ -199,8 +199,8 @@ def _js_meta_subset(d: dict[str, Any]) -> dict[str, Any]:
 
 
 def _strip_row_indices(q_data: dict[str, Any]) -> dict[str, Any]:
-    """Strip v3 M3 `row_indices` when comparing against v2 QueryResponse.model_dump()."""
-    return {k: v for k, v in q_data.items() if k != "row_indices"}
+    """Return QueryResponse dict intact now that Python QueryResponse includes M3 row_indices."""
+    return q_data
 
 
 class _EngineHarness:
