@@ -41,6 +41,7 @@ MAX_FILTER_GROUP_DEPTH: int = 10
 MAX_VIRTUAL_LIMIT: int = 500
 MAX_AUTOCOMPLETE_LIMIT: int = 500
 MAX_PROFILE_BINS: int = 100
+MAX_ROW_INDICES_FILTER: int = 200_000
 
 
 class FilterError(ValueError):
@@ -200,11 +201,31 @@ def _validate_group(
         _validate_group(column_types, subgroup, depth=depth + 1)
 
 
+def _validate_row_indices(row_indices: Any) -> list[int]:
+    """Validate optional exact irregular-lasso row_indices list."""
+    if not isinstance(row_indices, list):
+        raise FilterError("Invalid row_indices: expected a list of non-negative integers.")
+    if len(row_indices) > MAX_ROW_INDICES_FILTER:
+        raise FilterError(
+            f"row_indices exceeds maximum limit of {MAX_ROW_INDICES_FILTER:,} selected rows."
+        )
+    validated: list[int] = []
+    for item in row_indices:
+        if isinstance(item, bool) or not isinstance(item, int) or item < 0:
+            raise FilterError(
+                f"Invalid row index {item!r} in row_indices: expected non-negative integers."
+            )
+        validated.append(item)
+    return validated
+
+
 def validate_filter_state(
     column_types: Mapping[str, ColumnType],
     filter_state: FilterState,
+    *,
+    row_indices: list[int] | None = None,
 ) -> None:
-    """Strictly validate every filter rule, nested group, search, and sort setting."""
+    """Strictly validate every filter rule, nested group, search, sort, and row_indices setting."""
     if filter_state.logic not in VALID_LOGICS:
         raise FilterError(
             f"Invalid filter logic {filter_state.logic!r}. Allowed: 'AND', 'OR'."
@@ -248,6 +269,10 @@ def validate_filter_state(
 
     if filter_state.group is not None:
         _validate_group(column_types, filter_state.group, depth=1)
+
+    eff_row_indices = row_indices if row_indices is not None else getattr(filter_state, "row_indices", None)
+    if eff_row_indices is not None:
+        _validate_row_indices(eff_row_indices)
 
 
 def _evaluate_rule(
@@ -452,9 +477,12 @@ def apply_filter_state(
     df: pd.DataFrame,
     column_types: Mapping[str, ColumnType],
     filter_state: FilterState,
+    *,
+    row_indices: list[int] | None = None,
 ) -> pd.DataFrame:
-    """Validate and apply all filters/groups, global search, and stable sorting."""
-    validate_filter_state(column_types, filter_state)
+    """Validate and apply all filters/groups, global search, optional row_indices lasso mask, and stable sorting."""
+    eff_row_indices = row_indices if row_indices is not None else getattr(filter_state, "row_indices", None)
+    validate_filter_state(column_types, filter_state, row_indices=eff_row_indices)
 
     filter_mask: np.ndarray | None = None
     if filter_state.group is not None:
@@ -481,12 +509,19 @@ def apply_filter_state(
             df, column_types, filter_state.search, filter_state.search_columns
         )
 
-    if filter_mask is not None and search_mask is not None:
-        result = df.loc[filter_mask & search_mask]
-    elif filter_mask is not None:
-        result = df.loc[filter_mask]
-    elif search_mask is not None:
-        result = df.loc[search_mask]
+    lasso_mask: np.ndarray | None = None
+    if eff_row_indices is not None:
+        if eff_row_indices:
+            lasso_mask = np.asarray(df.index.isin(set(eff_row_indices)), dtype=bool)
+        else:
+            lasso_mask = np.zeros(len(df), dtype=bool)
+
+    active_masks = [m for m in (filter_mask, search_mask, lasso_mask) if m is not None]
+    if active_masks:
+        final_mask = active_masks[0].copy() if len(active_masks) > 1 else active_masks[0]
+        for m in active_masks[1:]:
+            final_mask &= m
+        result = df.loc[final_mask]
     else:
         result = df.copy(deep=False)
 
@@ -576,6 +611,11 @@ def paginate_dataframe(
         [serialize_scalar(val) for val in row]
         for row in page_df.itertuples(index=False, name=None)
     ]
+    page_row_indices = [int(idx) for idx in page_df.index.tolist()]
+
+    extra_kwargs: dict[str, Any] = {}
+    if "row_indices" in QueryResponse.model_fields:
+        extra_kwargs["row_indices"] = page_row_indices
 
     return QueryResponse(
         columns=columns,
@@ -585,7 +625,37 @@ def paginate_dataframe(
         page_size=resp_page_size,
         total_pages=total_pages,
         rows=rows,
+        **extra_kwargs,
     )
+
+
+def paginate_dataframe_with_indices(
+    df_filtered: pd.DataFrame,
+    total_rows: int,
+    page: int,
+    page_size: int,
+    column_types: Mapping[str, ColumnType],
+    offset: int | None = None,
+    limit: int | None = None,
+) -> tuple[QueryResponse, list[int]]:
+    """Paginate df_filtered and also return canonical stored.df row_indices for bi-directional brushing (V3-23)."""
+    resp = paginate_dataframe(
+        df_filtered,
+        total_rows,
+        page,
+        page_size,
+        column_types,
+        offset=offset,
+        limit=limit,
+    )
+    if offset is not None or limit is not None:
+        start = 0 if offset is None else offset
+        end = start + (page_size if limit is None else limit)
+    else:
+        start = (page - 1) * page_size
+        end = start + page_size
+    row_indices = [int(idx) for idx in df_filtered.iloc[start:end].index.tolist()]
+    return resp, row_indices
 
 
 def compute_column_stats(

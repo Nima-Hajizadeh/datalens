@@ -18,17 +18,21 @@ from backend.ingest import (
     _disambiguate_headers,
     _numeric_series_to_clean_string,
     infer_dataframe_schema,
+    serialize_scalar,
 )
 from backend.models import ColumnMeta, ColumnType, StepHistoryEntry, TransformStep
 from backend.store import DatasetStore, StoredDataset
 
 RECIPE_SCHEMA_VERSION: int = 2
+SUPPORTED_RECIPE_SCHEMA_VERSIONS: frozenset[int] = frozenset({2, 3})
 MAX_EXPR_LENGTH: int = 2_000
 MAX_AST_NODES: int = 250
 MAX_AST_DEPTH: int = 25
 MAX_PIVOT_COLUMNS: int = 500
+MAX_UNPIVOT_ROWS: int = 5_000_000
 MAX_CLUSTER_UNIQUE: int = 2_000
 MAX_SCALAR_EXPONENT: float = 1_000.0
+MAX_TOKEN_REGEX_LENGTH: int = 500
 
 SUPPORTED_STEP_OPS: frozenset[str] = frozenset(
     {
@@ -41,6 +45,10 @@ SUPPORTED_STEP_OPS: frozenset[str] = frozenset(
         "pivot",
         "biotech_preset",
         "cluster_merge",
+        "unpivot",
+        "unpivot_plate_grid",
+        "extract_tokens",
+        "tag_selection",
     }
 )
 
@@ -51,8 +59,33 @@ NUMERIC_ONLY_AGG_FUNCS: frozenset[str] = frozenset({"sum", "mean", "median", "st
 ALLOWED_PIVOT_AGGS: frozenset[str] = frozenset({"mean", "sum", "count", "median", "min", "max"})
 ALLOWED_JOIN_HOW: frozenset[str] = frozenset({"inner", "left", "right", "outer"})
 ALLOWED_CONCAT_MODES: frozenset[str] = frozenset({"inner", "outer"})
-ALLOWED_BIOTECH_PRESETS: frozenset[str] = frozenset({"bh_fdr", "log2p1", "neg_log10", "zscore"})
+ALLOWED_BIOTECH_PRESETS: frozenset[str] = frozenset(
+    {"bh_fdr", "log2p1", "neg_log10", "zscore", "arcsinh"}
+)
 ALLOWED_COLUMN_TYPES: frozenset[str] = frozenset({"numeric", "categorical", "text"})
+_PLATE_ROW_96: tuple[str, ...] = tuple("ABCDEFGH")
+_PLATE_ROW_384: tuple[str, ...] = tuple("ABCDEFGHIJKLMNOP")
+_PLATE_COL_HEADER_RE = re.compile(r"^(?:col(?:umn)?|c)?[\s_-]*0*([1-9][0-9]?)$", re.IGNORECASE)
+_COMPOUND_EXTS: tuple[str, ...] = (
+    ".csv.gz",
+    ".tsv.gz",
+    ".txt.gz",
+    ".json.gz",
+    ".jsonl.gz",
+    ".ndjson.gz",
+)
+_SIMPLE_EXTS: tuple[str, ...] = (
+    ".csv",
+    ".tsv",
+    ".txt",
+    ".xlsx",
+    ".parquet",
+    ".pq",
+    ".json",
+    ".jsonl",
+    ".ndjson",
+    ".gmt",
+)
 
 ALLOWED_AST_FUNCTIONS: frozenset[str] = frozenset(
     {
@@ -1360,6 +1393,7 @@ def _op_biotech_preset(
         "log2p1": f"{col}_log2p1",
         "neg_log10": f"{col}_neg_log10",
         "zscore": f"{col}_zscore",
+        "arcsinh": f"{col}_arcsinh",
     }
     raw_new = params.get("new_column")
     new_col = raw_new.strip() if isinstance(raw_new, str) and raw_new.strip() else default_names[preset]
@@ -1433,6 +1467,27 @@ def _op_biotech_preset(
         if bool(valid_mask.any()):
             clipped = np.maximum(arr[valid_mask], floor_val)
             out[valid_mask] = -np.log10(clipped) + 0.0
+        work[new_col] = out
+        return work, {}, warnings_list
+
+    if preset == "arcsinh":
+        raw_cofactor = params.get("cofactor", 5.0)
+        if isinstance(raw_cofactor, bool):
+            raise TransformError("Parameter 'cofactor' must be a positive finite number.")
+        try:
+            cofactor = float(raw_cofactor)
+        except (TypeError, ValueError) as exc:
+            raise TransformError(
+                f"Invalid arcsinh cofactor {raw_cofactor!r}: must be a positive finite number."
+            ) from exc
+        if not math.isfinite(cofactor) or cofactor <= 0.0:
+            raise TransformError(
+                f"Invalid arcsinh cofactor {cofactor!r}: must be > 0 and finite (e.g., 5.0 for CyTOF or 150.0 for flow cytometry)."
+            )
+        fin_mask = np.isfinite(arr)
+        out = np.full(len(arr), np.nan, dtype=np.float64)
+        if bool(fin_mask.any()):
+            out[fin_mask] = np.arcsinh(arr[fin_mask] / cofactor)
         work[new_col] = out
         return work, {}, warnings_list
 
@@ -1517,6 +1572,610 @@ def _op_cluster_merge(
     replaced = series.astype("str").where(~non_null_mask, series.astype("str").replace(clean_map))
     work[col] = replaced.where(non_null_mask, np.nan)
     return work, {}, []
+
+
+# ---------------------------------------------------------------------------
+# 3B. DataLens v3 Workflow Transforms (V3-34, V3-37, V3-23)
+# ---------------------------------------------------------------------------
+
+
+def _strip_known_file_extension(text: str) -> str:
+    """Strip known tabular data extensions (including .csv.gz / .tsv.gz) from a filename string."""
+    lowered = text.lower()
+    for ext in _COMPOUND_EXTS:
+        if lowered.endswith(ext):
+            return text[: -len(ext)]
+    for ext in _SIMPLE_EXTS:
+        if lowered.endswith(ext):
+            return text[: -len(ext)]
+    return text
+
+
+def extract_tokens_from_strings(
+    values: Sequence[Optional[str]],
+    params: Mapping[str, Any],
+) -> tuple[list[str], dict[str, list[Optional[str]]], int, int, list[str]]:
+    """Parse structured metadata tokens from a sequence of strings via delimiter split or named regex.
+
+    Returns ``(field_names, extracted_columns, matched_count, unmatched_count, warnings)``.
+    """
+    mode = params.get("mode", "delimiter")
+    if mode not in ("delimiter", "regex"):
+        raise TransformError(
+            f"Unsupported extract_tokens mode {mode!r}. Choose 'delimiter' or 'regex'."
+        )
+    strip_ext = params.get("strip_extension", False)
+    if not isinstance(strip_ext, bool):
+        raise TransformError("Parameter 'strip_extension' must be a boolean.")
+
+    warnings_list: list[str] = []
+    matched_count = 0
+    unmatched_count = 0
+
+    if mode == "delimiter":
+        delim = params.get("delimiter", "_")
+        if not isinstance(delim, str) or delim == "":
+            raise TransformError(
+                "Delimiter token extraction requires a non-empty 'delimiter' string (e.g. '_' or '-')."
+            )
+        raw_fields = params.get("fields")
+        if not isinstance(raw_fields, list) or not raw_fields:
+            raise TransformError(
+                "Delimiter token extraction requires a non-empty 'fields' list of output column names."
+            )
+        slot_names: list[Optional[str]] = []
+        field_names: list[str] = []
+        seen_fields: set[str] = set()
+        for item in raw_fields:
+            if item is None or (isinstance(item, str) and item.strip() == ""):
+                slot_names.append(None)
+                continue
+            if not isinstance(item, str):
+                raise TransformError("Every entry in 'fields' must be a column name string or empty skip slot.")
+            clean = item.strip()
+            if clean in seen_fields:
+                raise TransformError(f"Duplicate target field name {clean!r} in 'fields'.")
+            seen_fields.add(clean)
+            slot_names.append(clean)
+            field_names.append(clean)
+
+        if not field_names:
+            raise TransformError("At least one non-empty target field name is required in 'fields'.")
+
+        extracted: dict[str, list[Optional[str]]] = {f: [] for f in field_names}
+        required_slots = [idx for idx, nm in enumerate(slot_names) if nm is not None]
+        for raw_val in values:
+            if raw_val is None or pd.isna(raw_val):
+                unmatched_count += 1
+                for f in field_names:
+                    extracted[f].append(None)
+                continue
+            text = str(raw_val)
+            if strip_ext:
+                text = _strip_known_file_extension(text)
+            parts = text.split(delim)
+            row_ok = True
+            for idx, nm in enumerate(slot_names):
+                if nm is None:
+                    continue
+                if idx < len(parts) and parts[idx] != "":
+                    extracted[nm].append(parts[idx])
+                else:
+                    extracted[nm].append(None)
+                    row_ok = False
+            if row_ok and required_slots:
+                matched_count += 1
+            else:
+                unmatched_count += 1
+
+        if unmatched_count > 0:
+            warnings_list.append(
+                f"Token extraction ({delim!r}): {unmatched_count:,} of {len(values):,} value(s) "
+                "had fewer tokens than requested fields; missing slots set to NA."
+            )
+        return field_names, extracted, matched_count, unmatched_count, warnings_list
+
+    # mode == "regex"
+    pattern = params.get("pattern")
+    if not isinstance(pattern, str) or not pattern.strip():
+        raise TransformError(
+            "Regex token extraction requires a non-empty 'pattern' with named groups like '(?P<plate>Plate\\d+)'."
+        )
+    if len(pattern) > MAX_TOKEN_REGEX_LENGTH:
+        raise TransformError(
+            f"Regex pattern exceeds maximum length of {MAX_TOKEN_REGEX_LENGTH} characters."
+        )
+    try:
+        compiled = re.compile(pattern)
+    except re.error as exc:
+        raise TransformError(f"Invalid regular expression {pattern!r}: {exc}") from exc
+
+    if not compiled.groupindex:
+        raise TransformError(
+            "Regex pattern must include at least one named capture group, e.g. '(?P<plate>[^_]+)_(?P<dose>[^_]+)'."
+        )
+
+    field_names = [
+        name for name, _ in sorted(compiled.groupindex.items(), key=lambda kv: kv[1])
+    ]
+    extracted = {f: [] for f in field_names}
+
+    for raw_val in values:
+        if raw_val is None or pd.isna(raw_val):
+            unmatched_count += 1
+            for f in field_names:
+                extracted[f].append(None)
+            continue
+        text = str(raw_val)
+        if strip_ext:
+            text = _strip_known_file_extension(text)
+        m = compiled.search(text)
+        if m is None:
+            unmatched_count += 1
+            for f in field_names:
+                extracted[f].append(None)
+        else:
+            matched_count += 1
+            gd = m.groupdict()
+            for f in field_names:
+                val = gd.get(f)
+                extracted[f].append(val if (val is not None and val != "") else None)
+
+    if unmatched_count > 0:
+        warnings_list.append(
+            f"Regex token extraction: {unmatched_count:,} of {len(values):,} value(s) did not match pattern."
+        )
+    return field_names, extracted, matched_count, unmatched_count, warnings_list
+
+
+def preview_extract_tokens(
+    samples: Sequence[str],
+    params: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Return live structured preview of delimiter or named-regex token extraction over sample strings."""
+    clean_samples = [str(s) for s in samples[:200]]
+    field_names, extracted, matched_cnt, unmatched_cnt, warns = extract_tokens_from_strings(
+        clean_samples, params
+    )
+    rows: list[dict[str, Any]] = []
+    for idx, inp in enumerate(clean_samples):
+        vals = {f: extracted[f][idx] for f in field_names}
+        is_matched = all(v is not None for v in vals.values()) if field_names else False
+        rows.append({"input": inp, "matched": is_matched, "extracted": vals})
+    return {
+        "fields": field_names,
+        "rows": rows,
+        "matched_count": int(matched_cnt),
+        "unmatched_count": int(unmatched_cnt),
+        "warnings": warns,
+    }
+
+
+def _op_extract_tokens(
+    df: pd.DataFrame,
+    column_types: Mapping[str, ColumnType],
+    params: Mapping[str, Any],
+) -> tuple[pd.DataFrame, dict[str, ColumnType], list[str]]:
+    """Extract structured metadata columns from an existing text/categorical column (V3-37)."""
+    _ = column_types
+    col = _require_col(df, params.get("column"))
+    work = df.copy(deep=True)
+    series = work[col]
+    raw_vals: list[Optional[str]] = [
+        None if pd.isna(v) else str(v) for v in series.tolist()
+    ]
+    field_names, extracted, _, _, warns = extract_tokens_from_strings(raw_vals, params)
+
+    for fname in field_names:
+        work[fname] = pd.Series(extracted[fname], index=work.index, dtype="str")
+
+    return work, {}, warns
+
+
+def _op_unpivot(
+    df: pd.DataFrame,
+    column_types: Mapping[str, ColumnType],
+    params: Mapping[str, Any],
+) -> tuple[pd.DataFrame, dict[str, ColumnType], list[str]]:
+    """Wide-to-long reshape (pandas.melt) with optional drop_na and var_name token split (V3-34)."""
+    _ = column_types
+    raw_id_vars = params.get("id_vars")
+    if raw_id_vars is None:
+        id_vars: list[str] = []
+    elif isinstance(raw_id_vars, str):
+        id_vars = [_require_col(df, raw_id_vars, "id_vars")]
+    elif isinstance(raw_id_vars, list):
+        id_vars = [_require_col(df, c, "id_vars") for c in raw_id_vars]
+    else:
+        raise TransformError("Parameter 'id_vars' must be a list of column names.")
+    if len(set(id_vars)) != len(id_vars):
+        raise TransformError("Parameter 'id_vars' contains duplicate column names.")
+
+    raw_val_vars = params.get("value_vars")
+    if raw_val_vars is None or (isinstance(raw_val_vars, list) and len(raw_val_vars) == 0):
+        id_set = set(id_vars)
+        value_vars = [str(c) for c in df.columns if str(c) not in id_set]
+    elif isinstance(raw_val_vars, str):
+        value_vars = [_require_col(df, raw_val_vars, "value_vars")]
+    elif isinstance(raw_val_vars, list):
+        value_vars = [_require_col(df, c, "value_vars") for c in raw_val_vars]
+    else:
+        raise TransformError("Parameter 'value_vars' must be a list of column names.")
+
+    if not value_vars:
+        raise TransformError(
+            "Unpivot requires at least one column in 'value_vars' (not all columns can be id_vars)."
+        )
+    if len(set(value_vars)) != len(value_vars):
+        raise TransformError("Parameter 'value_vars' contains duplicate column names.")
+    overlap = set(id_vars) & set(value_vars)
+    if overlap:
+        raise TransformError(
+            f"Columns cannot appear in both 'id_vars' and 'value_vars': {', '.join(sorted(overlap))}."
+        )
+
+    raw_var_name = params.get("var_name", "variable")
+    raw_val_name = params.get("value_name", "value")
+    if not isinstance(raw_var_name, str) or not raw_var_name.strip():
+        raise TransformError("Parameter 'var_name' must be a non-empty column name.")
+    if not isinstance(raw_val_name, str) or not raw_val_name.strip():
+        raise TransformError("Parameter 'value_name' must be a non-empty column name.")
+    var_name = raw_var_name.strip()
+    value_name = raw_val_name.strip()
+    if var_name == value_name:
+        raise TransformError("Parameters 'var_name' and 'value_name' must be distinct.")
+    if var_name in set(id_vars) or value_name in set(id_vars):
+        raise TransformError(
+            f"Parameters 'var_name' ({var_name!r}) and 'value_name' ({value_name!r}) cannot collide with id_vars."
+        )
+
+    drop_na = params.get("drop_na", False)
+    if not isinstance(drop_na, bool):
+        raise TransformError("Parameter 'drop_na' must be a boolean.")
+
+    est_rows = len(df) * len(value_vars)
+    if est_rows > MAX_UNPIVOT_ROWS:
+        raise TransformError(
+            f"Unpivot would produce {est_rows:,} rows, exceeding the safe limit of {MAX_UNPIVOT_ROWS:,} rows. "
+            "Select fewer value columns or filter rows first."
+        )
+
+    work = df.copy(deep=True)
+    melted = pd.melt(
+        work,
+        id_vars=id_vars,
+        value_vars=value_vars,
+        var_name=var_name,
+        value_name=value_name,
+    )
+    if drop_na:
+        melted = melted.dropna(subset=[value_name])
+    melted = melted.reset_index(drop=True)
+
+    warnings_list: list[str] = []
+    split_var = params.get("split_var")
+    if split_var is not None:
+        if not isinstance(split_var, Mapping):
+            raise TransformError("Parameter 'split_var' must be a JSON object with token extraction settings.")
+        raw_var_vals = [None if pd.isna(v) else str(v) for v in melted[var_name].tolist()]
+        f_names, extracted, _, _, split_warns = extract_tokens_from_strings(raw_var_vals, split_var)
+        warnings_list.extend(split_warns)
+        for fn in f_names:
+            if fn in set(id_vars) or fn == value_name:
+                raise TransformError(
+                    f"split_var target column {fn!r} collides with an existing output column."
+                )
+            melted[fn] = pd.Series(extracted[fn], index=melted.index, dtype="str")
+
+    if len(melted) > ROW_WARNING_THRESHOLD:
+        warnings_list.append(
+            f"Unpivoted dataset contains {len(melted):,} rows (exceeds {ROW_WARNING_THRESHOLD:,} row warning threshold)."
+        )
+
+    return melted, {}, warnings_list
+
+
+def _parse_plate_col_number(header: str, max_col: int) -> Optional[int]:
+    """Parse a plate grid column header ('1', '01', 'Col1', 'C12') to 1..max_col or None."""
+    m = _PLATE_COL_HEADER_RE.match(str(header).strip())
+    if not m:
+        return None
+    val = int(m.group(1))
+    return val if 1 <= val <= max_col else None
+
+
+def _op_unpivot_plate_grid(
+    df: pd.DataFrame,
+    column_types: Mapping[str, ColumnType],
+    params: Mapping[str, Any],
+) -> tuple[pd.DataFrame, dict[str, ColumnType], list[str]]:
+    """Unpivot an 8x12 (96-well) or 16x24 (384-well) plate matrix into tidy well records (V3-34)."""
+    _ = column_types
+    plate_format = str(params.get("plate_format", "auto")).strip().lower()
+    if plate_format not in ("auto", "96", "384"):
+        raise TransformError(
+            f"Unsupported plate_format {plate_format!r}. Allowed: 'auto', '96', or '384'."
+        )
+
+    raw_val_name = params.get("value_name", "value")
+    if not isinstance(raw_val_name, str) or not raw_val_name.strip():
+        raise TransformError("Parameter 'value_name' must be a non-empty column name.")
+    value_name = raw_val_name.strip()
+    if value_name in ("well", "row_letter", "col_num"):
+        raise TransformError(
+            f"Parameter 'value_name' cannot be {value_name!r} (reserved plate coordinate column)."
+        )
+
+    zero_pad = params.get("zero_pad_well", True)
+    if not isinstance(zero_pad, bool):
+        raise TransformError("Parameter 'zero_pad_well' must be a boolean.")
+    drop_na = params.get("drop_na", False)
+    if not isinstance(drop_na, bool):
+        raise TransformError("Parameter 'drop_na' must be a boolean.")
+
+    plate_id_col_param = params.get("plate_id_col")
+    plate_id_col: Optional[str] = None
+    if plate_id_col_param is not None and str(plate_id_col_param).strip() != "":
+        plate_id_col = _require_col(df, plate_id_col_param, "plate_id_col")
+
+    plate_id_const = params.get("plate_id")
+    if plate_id_const is not None:
+        plate_id_const = str(plate_id_const).strip()
+        if not plate_id_const:
+            plate_id_const = None
+
+    row_label_param = params.get("row_label_col")
+    row_label_col: Optional[str] = None
+    if row_label_param is not None and str(row_label_param).strip() != "":
+        row_label_col = _require_col(df, row_label_param, "row_label_col")
+    else:
+        valid_letters_all = set(_PLATE_ROW_384)
+        for col in df.columns:
+            col_s = str(col)
+            if col_s == plate_id_col:
+                continue
+            non_null = df[col_s].dropna()
+            if len(non_null) == 0:
+                continue
+            vals_upper = {str(v).strip().upper() for v in non_null.tolist()}
+            if vals_upper and vals_upper.issubset(valid_letters_all):
+                row_label_col = col_s
+                break
+        if row_label_col is None:
+            for col in df.columns:
+                col_s = str(col)
+                if col_s == plate_id_col or _parse_plate_col_number(col_s, 24) is not None:
+                    continue
+                if col_s.strip().lower() in {"row", "rows", "row_letter", "well_row", "plate_row"}:
+                    row_label_col = col_s
+                    break
+
+    excluded_cols = {c for c in (row_label_col, plate_id_col) if c is not None}
+
+    raw_value_cols = params.get("value_cols")
+    col_pairs: list[tuple[str, int]] = []
+    if raw_value_cols is not None and len(raw_value_cols) > 0:
+        if not isinstance(raw_value_cols, list):
+            raise TransformError("Parameter 'value_cols' must be a list of column names.")
+        for idx, c in enumerate(raw_value_cols, start=1):
+            cname = _require_col(df, c, "value_cols")
+            parsed_num = _parse_plate_col_number(cname, 24)
+            col_pairs.append((cname, parsed_num if parsed_num is not None else idx))
+    else:
+        for col in df.columns:
+            col_s = str(col)
+            if col_s in excluded_cols:
+                continue
+            parsed_num = _parse_plate_col_number(col_s, 24)
+            if parsed_num is not None:
+                col_pairs.append((col_s, parsed_num))
+
+    if not col_pairs:
+        raise TransformError(
+            "Could not find plate well columns (1–12 or 1–24). "
+            "Pass explicit 'value_cols' or ensure column headers match 1..12 / 1..24."
+        )
+
+    if row_label_col is not None:
+        raw_letters = [
+            "" if pd.isna(v) else str(v).strip().upper()
+            for v in df[row_label_col].tolist()
+        ]
+    else:
+        n_rows = len(df)
+        inferred_span = 16 if (plate_format == "384" or len(col_pairs) > 12 or n_rows > 8) else 8
+        if plate_id_col is None and n_rows > inferred_span:
+            raise TransformError(
+                f"Plate grid has {n_rows} rows without a row-label column (expected <= {inferred_span}). "
+                "Specify 'row_label_col' or 'plate_id_col'."
+            )
+        alphabet = _PLATE_ROW_384 if inferred_span == 16 else _PLATE_ROW_96
+        raw_letters = [alphabet[i % inferred_span] for i in range(n_rows)]
+
+    max_col_num = max(cn for _, cn in col_pairs)
+    non_empty_letters = [lt for lt in raw_letters if lt != ""]
+    has_384_letter = any(lt in set(_PLATE_ROW_384[8:]) for lt in non_empty_letters)
+    if plate_format == "auto":
+        resolved_fmt = "384" if (max_col_num > 12 or len(col_pairs) > 12 or has_384_letter) else "96"
+    else:
+        resolved_fmt = plate_format
+
+    allowed_letters = set(_PLATE_ROW_384 if resolved_fmt == "384" else _PLATE_ROW_96)
+    max_allowed_col = 24 if resolved_fmt == "384" else 12
+    expected_wells = 384 if resolved_fmt == "384" else 96
+
+    bad_letters = sorted({lt for lt in non_empty_letters if lt not in allowed_letters})
+    if bad_letters:
+        raise TransformError(
+            f"Invalid row letter(s) {bad_letters[:5]} for a {resolved_fmt}-well plate "
+            f"(expected A–{'P' if resolved_fmt == '384' else 'H'})."
+        )
+    bad_cols = [cn for _, cn in col_pairs if cn < 1 or cn > max_allowed_col]
+    if bad_cols:
+        raise TransformError(
+            f"Plate column number(s) {bad_cols[:5]} out of range 1–{max_allowed_col} for a {resolved_fmt}-well plate."
+        )
+
+    out_plate_ids: list[Optional[str]] = []
+    out_wells: list[str] = []
+    out_rows: list[str] = []
+    out_cols: list[int] = []
+    out_vals: list[Any] = []
+    include_plate_col = plate_id_col is not None or plate_id_const is not None
+
+    plate_series_vals = (
+        [None if pd.isna(v) else str(v) for v in df[plate_id_col].tolist()]
+        if plate_id_col is not None
+        else [plate_id_const] * len(df)
+    )
+
+    per_plate_well_counts: dict[str, int] = {}
+    per_plate_seen_wells: dict[str, set[str]] = {}
+    dup_wells_count = 0
+
+    for row_idx in range(len(df)):
+        r_letter = raw_letters[row_idx]
+        if not r_letter:
+            continue
+        pid_val = plate_series_vals[row_idx]
+        pid_key = "__single__" if pid_val is None else pid_val
+        for col_name, col_num in col_pairs:
+            val = df[col_name].iloc[row_idx]
+            if drop_na and pd.isna(val):
+                continue
+            well_id = f"{r_letter}{col_num:02d}" if zero_pad else f"{r_letter}{col_num}"
+            seen_set = per_plate_seen_wells.setdefault(pid_key, set())
+            if well_id in seen_set:
+                dup_wells_count += 1
+            else:
+                seen_set.add(well_id)
+            per_plate_well_counts[pid_key] = per_plate_well_counts.get(pid_key, 0) + 1
+            if include_plate_col:
+                out_plate_ids.append(pid_val)
+            out_wells.append(well_id)
+            out_rows.append(r_letter)
+            out_cols.append(col_num)
+            out_vals.append(val)
+
+    data_dict: dict[str, Any] = {}
+    if include_plate_col:
+        out_pid_col = plate_id_col if plate_id_col is not None else "plate_id"
+        data_dict[out_pid_col] = pd.Series(out_plate_ids, dtype="str")
+    data_dict["well"] = pd.Series(out_wells, dtype="str")
+    data_dict["row_letter"] = pd.Series(out_rows, dtype="str")
+    data_dict["col_num"] = pd.Series(out_cols, dtype=np.int64)
+    data_dict[value_name] = pd.Series(out_vals)
+
+    out_df = pd.DataFrame(data_dict).reset_index(drop=True)
+    warnings_list: list[str] = []
+    for pid_key, cnt in per_plate_well_counts.items():
+        if cnt != expected_wells:
+            label = f"plate '{pid_key}'" if pid_key != "__single__" else f"{resolved_fmt}-well plate"
+            warnings_list.append(
+                f"Ragged plate grid warning: {label} yielded {cnt:,} well(s) (expected {expected_wells})."
+            )
+    if dup_wells_count > 0:
+        warnings_list.append(
+            f"Plate grid contained {dup_wells_count:,} duplicate well coordinate(s) within the same plate."
+        )
+
+    return out_df, {}, warnings_list
+
+
+def _op_tag_selection(
+    df: pd.DataFrame,
+    column_types: Mapping[str, ColumnType],
+    params: Mapping[str, Any],
+) -> tuple[pd.DataFrame, dict[str, ColumnType], list[str]]:
+    """Tag brushed/lassoed rows into a new or existing categorical label column (V3-23 / M3)."""
+    _ = column_types
+    raw_new = params.get("new_column")
+    if not isinstance(raw_new, str) or not raw_new.strip():
+        raise TransformError("tag_selection requires a non-empty 'new_column' name.")
+    new_col = raw_new.strip()
+
+    match_mode = params.get("match_mode", "row_indices")
+    if match_mode not in ("row_indices", "id_values"):
+        raise TransformError(
+            f"Unsupported match_mode {match_mode!r}. Allowed: 'row_indices' or 'id_values'."
+        )
+
+    raw_sel_lbl = params.get("selected_label", "Selected")
+    if not isinstance(raw_sel_lbl, str) or not raw_sel_lbl.strip():
+        raise TransformError("Parameter 'selected_label' must be a non-empty string.")
+    selected_label = raw_sel_lbl.strip()
+
+    raw_unsel_lbl = params.get("unselected_label", "Other")
+    if raw_unsel_lbl is not None and not isinstance(raw_unsel_lbl, str):
+        raise TransformError("Parameter 'unselected_label' must be a string or null.")
+    unselected_label: Optional[str] = (
+        raw_unsel_lbl.strip() if isinstance(raw_unsel_lbl, str) and raw_unsel_lbl.strip() else None
+    )
+
+    merge_existing = params.get("merge_into_existing", False)
+    if not isinstance(merge_existing, bool):
+        raise TransformError("Parameter 'merge_into_existing' must be a boolean.")
+
+    n_rows = len(df)
+    warnings_list: list[str] = []
+
+    if match_mode == "row_indices":
+        raw_indices = params.get("selected_indices")
+        if not isinstance(raw_indices, list):
+            raise TransformError("match_mode='row_indices' requires a list of integer 'selected_indices'.")
+        valid_indices: set[int] = set()
+        oob_count = 0
+        for item in raw_indices:
+            if isinstance(item, bool) or not isinstance(item, int) or item < 0:
+                raise TransformError(
+                    f"Invalid row index {item!r} in 'selected_indices': expected non-negative integers."
+                )
+            if item < n_rows:
+                valid_indices.add(item)
+            else:
+                oob_count += 1
+        if oob_count > 0:
+            warnings_list.append(
+                f"tag_selection: ignored {oob_count:,} out-of-range row index(es) (>= {n_rows:,})."
+            )
+        selected_mask = np.zeros(n_rows, dtype=bool)
+        if valid_indices:
+            selected_mask[list(valid_indices)] = True
+    else:
+        id_col = _require_col(df, params.get("id_column"), "id_column")
+        raw_vals = params.get("selected_values")
+        if not isinstance(raw_vals, list) or not raw_vals:
+            raise TransformError(
+                "match_mode='id_values' requires a non-empty list of 'selected_values'."
+            )
+        target_set: set[str] = set()
+        for item in raw_vals:
+            if item is None or isinstance(item, bool):
+                raise TransformError("All entries in 'selected_values' must be non-null strings or numbers.")
+            target_set.add(str(item))
+        id_series = df[id_col]
+        if pd.api.types.is_numeric_dtype(id_series.dtype):
+            str_ids = _numeric_series_to_clean_string(id_series)
+        else:
+            str_ids = id_series.astype("str")
+        selected_mask = (id_series.notna() & str_ids.isin(target_set)).to_numpy(dtype=bool)
+
+    work = df.copy(deep=True)
+    if merge_existing and new_col in work.columns:
+        base_s = work[new_col]
+        if pd.api.types.is_numeric_dtype(base_s.dtype):
+            base_vals = _numeric_series_to_clean_string(base_s).tolist()
+        else:
+            base_vals = [None if pd.isna(v) else str(v) for v in base_s.tolist()]
+        tagged = [
+            selected_label if selected_mask[i] else (base_vals[i] if base_vals[i] is not None else unselected_label)
+            for i in range(n_rows)
+        ]
+    else:
+        tagged = [selected_label if selected_mask[i] else unselected_label for i in range(n_rows)]
+
+    work[new_col] = pd.Series(tagged, index=work.index, dtype="str")
+    return work, {}, warnings_list
 
 
 # ---------------------------------------------------------------------------
@@ -1776,6 +2435,15 @@ def _default_step_label(op: str, params: Mapping[str, Any]) -> str:
         return f"Preset {params.get('preset', '')} on {params.get('column', '')}"
     if op == "cluster_merge":
         return f"Merge typos in {params.get('column', 'column')}"
+    if op == "unpivot":
+        return f"Unpivot to {params.get('var_name', 'variable')}/{params.get('value_name', 'value')}"
+    if op == "unpivot_plate_grid":
+        fmt = params.get("plate_format", "auto")
+        return f"Unpivot {fmt}-well plate grid"
+    if op == "extract_tokens":
+        return f"Extract tokens from {params.get('column', 'column')}"
+    if op == "tag_selection":
+        return f"Tag selection into {params.get('new_column', 'column')}"
     return op
 
 
@@ -1820,6 +2488,14 @@ def _apply_single_step(
         next_df, new_ov, step_warns = _op_biotech_preset(df, column_types, params)
     elif op == "cluster_merge":
         next_df, new_ov, step_warns = _op_cluster_merge(df, column_types, params)
+    elif op == "unpivot":
+        next_df, new_ov, step_warns = _op_unpivot(df, column_types, params)
+    elif op == "unpivot_plate_grid":
+        next_df, new_ov, step_warns = _op_unpivot_plate_grid(df, column_types, params)
+    elif op == "extract_tokens":
+        next_df, new_ov, step_warns = _op_extract_tokens(df, column_types, params)
+    elif op == "tag_selection":
+        next_df, new_ov, step_warns = _op_tag_selection(df, column_types, params)
     else:  # pragma: no cover
         raise TransformError(f"Unsupported transform operation {op!r}.")
 
@@ -1835,9 +2511,9 @@ def _apply_single_step(
         for k, v in next_explicit.items():
             remapped[str(raw_map.get(k, k)).strip()] = v
         next_explicit = remapped
-    elif op in ("groupby", "pivot"):
+    elif op in ("groupby", "pivot", "unpivot", "unpivot_plate_grid"):
         next_explicit = {}
-    elif op == "derived":
+    elif op in ("derived", "tag_selection"):
         # Overwriting an existing column clears any prior explicit override on that column
         new_col = str(params.get("new_column", "")).strip()
         next_explicit.pop(new_col, None)
@@ -2159,9 +2835,9 @@ def apply_recipe(
         raise TransformError("Invalid recipe: expected a JSON object with 'schema_version' and 'steps'.")
 
     version = recipe.get("schema_version")
-    if version != RECIPE_SCHEMA_VERSION:
+    if version not in SUPPORTED_RECIPE_SCHEMA_VERSIONS:
         raise TransformError(
-            f"Unsupported recipe schema_version {version!r}. Expected {RECIPE_SCHEMA_VERSION}."
+            f"Unsupported recipe schema_version {version!r}. Expected 2 or 3."
         )
 
     raw_steps = recipe.get("steps")
@@ -2215,3 +2891,457 @@ def apply_recipe(
         step_cursor=candidate_cursor,
     )
     return updated, history, warnings_list
+
+
+# ---------------------------------------------------------------------------
+# 6. Step Diff & Retention Audit Inspector (V3-38 / R-WF-07)
+# ---------------------------------------------------------------------------
+
+
+def compute_step_diff(
+    original_df: pd.DataFrame,
+    base_type_overrides: Mapping[str, ColumnType],
+    steps: Sequence[TransformStep],
+    step_index: int,
+    *,
+    max_sample_rows: int = 10,
+) -> dict[str, Any]:
+    """Compute exact before-vs-after row, column, NaN, and group-imbalance delta for step_index."""
+    if (
+        isinstance(step_index, bool)
+        or not isinstance(step_index, int)
+        or step_index < 0
+        or step_index >= len(steps)
+    ):
+        raise TransformError(
+            f"Invalid step_index {step_index!r}: dataset has {len(steps)} transform step(s)."
+        )
+    if (
+        isinstance(max_sample_rows, bool)
+        or not isinstance(max_sample_rows, int)
+        or max_sample_rows < 0
+        or max_sample_rows > 100
+    ):
+        raise TransformError("Parameter 'max_sample_rows' must be an integer between 0 and 100.")
+
+    df_before, _, types_before, _, _, _ = _replay_steps(
+        original_df,
+        base_type_overrides,
+        steps,
+        step_index,
+    )
+    df_after, _, types_after, _, _, step_warnings = _replay_steps(
+        original_df,
+        base_type_overrides,
+        steps,
+        step_index + 1,
+    )
+
+    step = steps[step_index]
+    rows_before = int(len(df_before))
+    rows_after = int(len(df_after))
+    row_delta = rows_after - rows_before
+    retention_pct = 100.0 if rows_before == 0 else round((rows_after / rows_before) * 100.0, 2)
+
+    cols_before_list = [str(c) for c in df_before.columns]
+    cols_after_list = [str(c) for c in df_after.columns]
+    cols_before_set = set(cols_before_list)
+    cols_after_set = set(cols_after_list)
+
+    columns_added = [c for c in cols_after_list if c not in cols_before_set]
+    columns_removed = [c for c in cols_before_list if c not in cols_after_set]
+    shared_cols = [c for c in cols_after_list if c in cols_before_set]
+
+    columns_type_changed: list[dict[str, str]] = []
+    for c in shared_cols:
+        bt = types_before.get(c)
+        at = types_after.get(c)
+        if bt is not None and at is not None and bt != at:
+            columns_type_changed.append({"column": c, "before_type": bt, "after_type": at})
+
+    nan_deltas: list[dict[str, Any]] = []
+    for c in cols_after_list:
+        na_after = int(df_after[c].isna().sum())
+        na_before = int(df_before[c].isna().sum()) if c in cols_before_set else 0
+        delta = na_after - na_before
+        if delta != 0 or (c in columns_added and na_after > 0):
+            nan_deltas.append(
+                {
+                    "column": c,
+                    "nan_before": na_before,
+                    "nan_after": na_after,
+                    "nan_delta": delta,
+                }
+            )
+
+    row_realigning_ops = {"groupby", "pivot", "unpivot", "unpivot_plate_grid"}
+    cells_modified: Optional[int] = None
+    sample_changes: list[dict[str, Any]] = []
+
+    if step.op not in row_realigning_ops and rows_before == rows_after and rows_before > 0:
+        total_mod = 0
+        for c in shared_cols:
+            s_b = df_before[c]
+            s_a = df_after[c]
+            na_b = s_b.isna().to_numpy(dtype=bool)
+            na_a = s_a.isna().to_numpy(dtype=bool)
+            both_na = na_b & na_a
+            same_na = na_b == na_a
+            if pd.api.types.is_numeric_dtype(s_b.dtype) and pd.api.types.is_numeric_dtype(s_a.dtype):
+                arr_b = s_b.to_numpy(dtype=np.float64, na_value=np.nan)
+                arr_a = s_a.to_numpy(dtype=np.float64, na_value=np.nan)
+                with np.errstate(invalid="ignore"):
+                    eq = (arr_b == arr_a) | (np.isnan(arr_b) & np.isnan(arr_a))
+                diff_mask = ~eq
+            else:
+                vb = s_b.astype("str").to_numpy(dtype=object)
+                va = s_a.astype("str").to_numpy(dtype=object)
+                diff_mask = (~both_na) & ((~same_na) | (vb != va))
+            diff_pos = np.flatnonzero(diff_mask)
+            total_mod += int(len(diff_pos))
+            if max_sample_rows > 0 and len(sample_changes) < max_sample_rows:
+                for pos in diff_pos[: max_sample_rows - len(sample_changes)].tolist():
+                    if len(sample_changes) >= max_sample_rows:
+                        break
+                    sample_changes.append(
+                        {
+                            "kind": "modified_cell",
+                            "row_index": int(pos),
+                            "column": c,
+                            "before": serialize_scalar(s_b.iloc[pos]),
+                            "after": serialize_scalar(s_a.iloc[pos]),
+                        }
+                    )
+        cells_modified = total_mod
+    elif step.op in ("missing", "deduplicate") and rows_after < rows_before and max_sample_rows > 0:
+        if step.op == "missing":
+            raw_cols = step.params.get("columns") or (
+                [step.params["column"]] if step.params.get("column") is not None else None
+            )
+            subset = [str(c) for c in raw_cols] if isinstance(raw_cols, list) and raw_cols else None
+            how = str(step.params.get("how", "any"))
+            sub_df = df_before[subset] if subset else df_before
+            dropped_mask = sub_df.isna().all(axis=1) if how == "all" else sub_df.isna().any(axis=1)
+        else:
+            raw_sub = step.params.get("subset")
+            subset = [str(c) for c in raw_sub] if isinstance(raw_sub, list) and raw_sub else None
+            keep = str(step.params.get("keep", "first"))
+            dropped_mask = df_before.duplicated(subset=subset, keep=keep)  # type: ignore[arg-type]
+
+        dropped_pos = np.flatnonzero(dropped_mask.to_numpy(dtype=bool))[:max_sample_rows]
+        preview_cols = cols_before_list[:12]
+        for pos in dropped_pos.tolist():
+            row_obj = {
+                col_n: serialize_scalar(df_before[col_n].iloc[pos])
+                for col_n in preview_cols
+            }
+            sample_changes.append(
+                {
+                    "kind": "dropped_row",
+                    "row_index": int(pos),
+                    "values": row_obj,
+                }
+            )
+
+    group_imbalance_warnings: list[dict[str, Any]] = []
+    if rows_before > 0 and rows_after < rows_before:
+        for c in shared_cols:
+            if types_before.get(c) != "categorical":
+                continue
+            vc_before = df_before[c].dropna().astype("str").value_counts()
+            if len(vc_before) == 0 or len(vc_before) > 20:
+                continue
+            vc_after = df_after[c].dropna().astype("str").value_counts()
+            for grp_val, cnt_b in vc_before.items():
+                cb = int(cnt_b)
+                if cb < 2:
+                    continue
+                ca = int(vc_after.get(grp_val, 0))
+                loss_pct = round(((cb - ca) / cb) * 100.0, 2)
+                if loss_pct > 50.0:
+                    group_imbalance_warnings.append(
+                        {
+                            "column": c,
+                            "group": str(grp_val),
+                            "count_before": cb,
+                            "count_after": ca,
+                            "loss_pct": loss_pct,
+                            "message": (
+                                f"Group '{grp_val}' in column '{c}' lost {loss_pct:.1f}% of rows "
+                                f"({cb:,} -> {ca:,})."
+                            ),
+                        }
+                    )
+
+    return {
+        "step_index": int(step_index),
+        "step_id": step.id,
+        "op": step.op,
+        "label": step.label or _default_step_label(step.op, step.params),
+        "rows_before": rows_before,
+        "rows_after": rows_after,
+        "row_delta": int(row_delta),
+        "retention_pct": retention_pct,
+        "cols_before": len(cols_before_list),
+        "cols_after": len(cols_after_list),
+        "columns_added": columns_added,
+        "columns_removed": columns_removed,
+        "columns_type_changed": columns_type_changed,
+        "cells_modified": cells_modified,
+        "nan_deltas": nan_deltas,
+        "group_imbalance_warnings": group_imbalance_warnings,
+        "sample_changes": sample_changes,
+        "warnings": list(step_warnings),
+    }
+
+
+def _render_token_extract_lines(
+    source_col: str,
+    params: Mapping[str, Any],
+) -> tuple[list[str], set[str]]:
+    """Emit safe repr()-quoted Python lines for delimiter or named-regex token extraction."""
+    mode = str(params.get("mode", "delimiter"))
+    strip_ext = bool(params.get("strip_extension", False))
+    extra_imports: set[str] = set()
+    lines: list[str] = [
+        f"_src_vals = [None if pd.isna(_v) else str(_v) for _v in df[{source_col!r}].tolist()]",
+    ]
+    if strip_ext:
+        lines.extend(
+            [
+                f"_strip_exts = {(_COMPOUND_EXTS + _SIMPLE_EXTS)!r}",
+                "def _strip_ext(_s):",
+                "    _lo = _s.lower()",
+                "    for _e in _strip_exts:",
+                "        if _lo.endswith(_e):",
+                "            return _s[:-len(_e)]",
+                "    return _s",
+                "_src_vals = [None if _v is None else _strip_ext(_v) for _v in _src_vals]",
+            ]
+        )
+
+    if mode == "delimiter":
+        delim = str(params.get("delimiter", "_"))
+        raw_fields = list(params.get("fields") or [])
+        slot_names = [
+            (f.strip() if isinstance(f, str) and f.strip() else None)
+            for f in raw_fields
+        ]
+        field_names = [f for f in slot_names if f is not None]
+        lines.extend(
+            [
+                f"_slot_names = {slot_names!r}",
+                f"_extracted = {{_fn: [] for _fn in {field_names!r}}}",
+                "for _v in _src_vals:",
+                "    _parts = [] if _v is None else _v.split(" + repr(delim) + ")",
+                "    for _idx, _nm in enumerate(_slot_names):",
+                "        if _nm is None:",
+                "            continue",
+                "        _extracted[_nm].append(_parts[_idx] if (_idx < len(_parts) and _parts[_idx] != '') else None)",
+                f"for _fn in {field_names!r}:",
+                "    df[_fn] = pd.Series(_extracted[_fn], index=df.index, dtype='str')",
+            ]
+        )
+        return lines, extra_imports
+
+    extra_imports.add("re")
+    pattern = str(params.get("pattern", ""))
+    compiled = re.compile(pattern)
+    field_names = [name for name, _ in sorted(compiled.groupindex.items(), key=lambda kv: kv[1])]
+    lines.extend(
+        [
+            f"_pat = re.compile({pattern!r})",
+            f"_extracted = {{_fn: [] for _fn in {field_names!r}}}",
+            "for _v in _src_vals:",
+            "    _m = None if _v is None else _pat.search(_v)",
+            "    _gd = _m.groupdict() if _m is not None else {}",
+            f"    for _fn in {field_names!r}:",
+            "        _val = _gd.get(_fn)",
+            "        _extracted[_fn].append(_val if (_val is not None and _val != '') else None)",
+            f"for _fn in {field_names!r}:",
+            "    df[_fn] = pd.Series(_extracted[_fn], index=df.index, dtype='str')",
+        ]
+    )
+    return lines, extra_imports
+
+
+def render_v3_transform_step_code(
+    step_num: int,
+    step: TransformStep,
+    cur_df: pd.DataFrame,
+    cur_col_types: Mapping[str, ColumnType],
+    need_str_helper: list[bool],
+) -> tuple[list[str], set[str]]:
+    """Emit exact-parity, strictly repr()-quoted Pandas/NumPy code for v3 transform ops."""
+    _ = cur_col_types
+    op = step.op
+    params = step.params
+    extra_imports: set[str] = set()
+    label = step.label or _default_step_label(op, params)
+    lines: list[str] = [f"# Step {step_num}: {op!r} ({label!r})"]
+
+    if op == "biotech_preset" and str(params.get("preset", "")) == "arcsinh":
+        col = str(params.get("column", ""))
+        raw_new = params.get("new_column")
+        new_col = raw_new.strip() if isinstance(raw_new, str) and raw_new.strip() else f"{col}_arcsinh"
+        cofactor = float(params.get("cofactor", 5.0))
+        lines.extend(
+            [
+                f"_arr = df[{col!r}].to_numpy(dtype=np.float64, na_value=np.nan)",
+                "_out = np.full(len(_arr), np.nan, dtype=np.float64)",
+                "_fin = np.isfinite(_arr)",
+                "if bool(_fin.any()):",
+                f"    _out[_fin] = np.arcsinh(_arr[_fin] / {cofactor!r})",
+                f"df[{new_col!r}] = _out",
+            ]
+        )
+        return lines, extra_imports
+
+    if op == "unpivot":
+        raw_id = params.get("id_vars")
+        id_vars = [str(raw_id)] if isinstance(raw_id, str) else [str(c) for c in (raw_id or [])]
+        raw_vv = params.get("value_vars")
+        if raw_vv is None or (isinstance(raw_vv, list) and not raw_vv):
+            id_set = set(id_vars)
+            value_vars = [str(c) for c in cur_df.columns if str(c) not in id_set]
+        elif isinstance(raw_vv, str):
+            value_vars = [raw_vv]
+        else:
+            value_vars = [str(c) for c in raw_vv]
+        var_name = str(params.get("var_name", "variable")).strip()
+        value_name = str(params.get("value_name", "value")).strip()
+        drop_na = bool(params.get("drop_na", False))
+        lines.append(
+            f"df = pd.melt(df, id_vars={id_vars!r}, value_vars={value_vars!r}, "
+            f"var_name={var_name!r}, value_name={value_name!r})"
+        )
+        if drop_na:
+            lines.append(f"df = df.dropna(subset=[{value_name!r}])")
+        lines.append("df = df.reset_index(drop=True)")
+        split_var = params.get("split_var")
+        if isinstance(split_var, Mapping):
+            sub_lines, sub_imps = _render_token_extract_lines(var_name, split_var)
+            lines.extend(sub_lines)
+            extra_imports.update(sub_imps)
+        return lines, extra_imports
+
+    if op == "unpivot_plate_grid":
+        plate_format = str(params.get("plate_format", "auto")).strip().lower()
+        value_name = str(params.get("value_name", "value")).strip()
+        zero_pad = bool(params.get("zero_pad_well", True))
+        drop_na = bool(params.get("drop_na", False))
+        plate_id_col = params.get("plate_id_col")
+        plate_id_col = str(plate_id_col).strip() if plate_id_col and str(plate_id_col).strip() else None
+        plate_id_const = params.get("plate_id")
+        plate_id_const = str(plate_id_const).strip() if plate_id_const and str(plate_id_const).strip() else None
+
+        row_label_col = params.get("row_label_col")
+        row_label_col = str(row_label_col).strip() if row_label_col and str(row_label_col).strip() else None
+        if row_label_col is None:
+            valid_letters_all = set(_PLATE_ROW_384)
+            for col in cur_df.columns:
+                cs = str(col)
+                if cs == plate_id_col:
+                    continue
+                nn = cur_df[cs].dropna()
+                if len(nn) > 0 and {str(v).strip().upper() for v in nn.tolist()}.issubset(valid_letters_all):
+                    row_label_col = cs
+                    break
+        excluded = {c for c in (row_label_col, plate_id_col) if c is not None}
+        raw_vc = params.get("value_cols")
+        col_pairs: list[tuple[str, int]] = []
+        if raw_vc:
+            for idx, c in enumerate(raw_vc, start=1):
+                cn = _parse_plate_col_number(str(c), 24)
+                col_pairs.append((str(c), cn if cn is not None else idx))
+        else:
+            for col in cur_df.columns:
+                cs = str(col)
+                if cs in excluded:
+                    continue
+                cn = _parse_plate_col_number(cs, 24)
+                if cn is not None:
+                    col_pairs.append((cs, cn))
+
+        inferred_span = 16 if (plate_format == "384" or len(col_pairs) > 12 or len(cur_df) > 8) else 8
+        include_pid = plate_id_col is not None or plate_id_const is not None
+        out_pid_col = plate_id_col if plate_id_col is not None else "plate_id"
+        lines.extend(
+            [
+                f"_col_pairs = {col_pairs!r}",
+                "_records = []",
+                f"_alphabet = {list(_PLATE_ROW_384 if inferred_span == 16 else _PLATE_ROW_96)!r}",
+                "for _ridx in range(len(df)):",
+                (
+                    f"    _rl = '' if pd.isna(df[{row_label_col!r}].iloc[_ridx]) else str(df[{row_label_col!r}].iloc[_ridx]).strip().upper()"
+                    if row_label_col is not None
+                    else f"    _rl = _alphabet[_ridx % {inferred_span}]"
+                ),
+                "    if not _rl:",
+                "        continue",
+                "    for _cname, _cnum in _col_pairs:",
+                "        _v = df[_cname].iloc[_ridx]",
+                f"        if {drop_na!r} and pd.isna(_v):",
+                "            continue",
+                (
+                    "        _well = f'{_rl}{_cnum:02d}'"
+                    if zero_pad
+                    else "        _well = f'{_rl}{_cnum}'"
+                ),
+                (
+                    f"        _pid = (None if pd.isna(df[{plate_id_col!r}].iloc[_ridx]) else str(df[{plate_id_col!r}].iloc[_ridx]))"
+                    if plate_id_col is not None
+                    else f"        _pid = {plate_id_const!r}"
+                ),
+                (
+                    f"        _rec = {{{out_pid_col!r}: _pid, 'well': _well, 'row_letter': _rl, 'col_num': _cnum, {value_name!r}: _v}}"
+                    if include_pid
+                    else f"        _rec = {{'well': _well, 'row_letter': _rl, 'col_num': _cnum, {value_name!r}: _v}}"
+                ),
+                "        _records.append(_rec)",
+                "df = pd.DataFrame(_records).reset_index(drop=True)",
+            ]
+        )
+        return lines, extra_imports
+
+    if op == "extract_tokens":
+        col = str(params.get("column", ""))
+        tok_lines, tok_imps = _render_token_extract_lines(col, params)
+        lines.extend(tok_lines)
+        extra_imports.update(tok_imps)
+        return lines, extra_imports
+
+    if op == "tag_selection":
+        new_col = str(params.get("new_column", "")).strip()
+        match_mode = str(params.get("match_mode", "row_indices"))
+        sel_lbl = str(params.get("selected_label", "Selected")).strip()
+        raw_unsel = params.get("unselected_label", "Other")
+        unsel_lbl = raw_unsel.strip() if isinstance(raw_unsel, str) and raw_unsel.strip() else None
+        merge_existing = bool(params.get("merge_into_existing", False))
+        if match_mode == "row_indices":
+            sel_indices = [int(i) for i in (params.get("selected_indices") or [])]
+            lines.append(f"_sel_mask = df.index.isin({sel_indices!r})")
+        else:
+            id_col = str(params.get("id_column", ""))
+            sel_vals = [str(v) for v in (params.get("selected_values") or [])]
+            need_str_helper[0] = True
+            lines.extend(
+                [
+                    f"_id_s = _numeric_to_clean_str(df[{id_col!r}]) if pd.api.types.is_numeric_dtype(df[{id_col!r}].dtype) else df[{id_col!r}].astype('str')",
+                    f"_sel_mask = (df[{id_col!r}].notna() & _id_s.isin({sel_vals!r})).to_numpy(dtype=bool)",
+                ]
+            )
+        if merge_existing and new_col in cur_df.columns:
+            lines.extend(
+                [
+                    f"_base = df[{new_col!r}].astype('str').where(df[{new_col!r}].notna(), {unsel_lbl!r})",
+                    f"df[{new_col!r}] = pd.Series(np.where(_sel_mask, {sel_lbl!r}, _base), index=df.index, dtype='str')",
+                ]
+            )
+        else:
+            lines.append(
+                f"df[{new_col!r}] = pd.Series(np.where(_sel_mask, {sel_lbl!r}, {unsel_lbl!r}), index=df.index, dtype='str')"
+            )
+        return lines, extra_imports
+
+    raise TransformError(f"Unsupported v3 transform op {op!r} for code generation.")
