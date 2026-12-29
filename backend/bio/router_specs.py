@@ -1,0 +1,1138 @@
+"""Unified Router Specs, Dispatch Registry, and Standalone Python Codegen Emitters for DataLens v3.
+
+Provides `@lead` a single clean integration point for wiring all `/api/bio/*` endpoints into
+`backend/main.py`, `backend/browser_api.py`, and `backend/codegen.py`:
+- Pydantic v2 request schemas (`BioAnalysisRequest` + typed per-endpoint models)
+- `dispatch_bio_analysis(analysis_type, df, params, *, runtime_mode="local", plot_params=None)`
+  which executes the scientific analysis AND optionally attaches the publication-ready Plotly figure
+  AND standalone reproducible Python code snippet.
+- `generate_bio_python_snippet(analysis_type, params)` emitting 100% standalone Python using ONLY
+  `numpy`, `pandas`, `scipy`, and `statsmodels` (zero `backend.*` imports), strictly `repr()`-quoted
+  on every user-supplied column name, group label, filename, or `.gmt` string.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import Any, Literal, Optional
+
+import pandas as pd
+from pydantic import BaseModel, Field
+
+from backend.bio.clustering import run_kmeans, run_tsne
+from backend.bio.common import BioAssayError, RANDOM_SEED, RuntimeMode, sanitize_json, validate_runtime_mode
+from backend.bio.curves import (
+    fit_dose_response,
+    fit_enzyme_kinetics,
+    fit_growth_curve,
+    fit_standard_curve,
+)
+from backend.bio.gsea import run_ora, run_preranked_gsea
+from backend.bio.plates import analyze_plate
+from backend.bio.qpcr import run_qpcr_ddct
+from backend.bio.synergy import run_drug_synergy
+from backend.models import FilterState
+from backend.plots.bio import (
+    build_bland_altman_plot,
+    build_cytometry_plot,
+    build_dose_response_plot,
+    build_enzyme_kinetics_plot,
+    build_growth_curve_plot,
+    build_gsea_plot,
+    build_kaplan_meier_plot,
+    build_kmeans_plot,
+    build_plate_heatmap_plot,
+    build_power_curve_plot,
+    build_qpcr_plot,
+    build_regression_diagnostics_plot,
+    build_roc_curve_plot,
+    build_standard_curve_plot,
+    build_superplot_figure,
+    build_synergy_plot,
+    build_tsne_plot,
+    build_upset_plot,
+)
+from backend.stats.advanced import (
+    run_bland_altman,
+    run_cytometry_gate,
+    run_deming_regression,
+    run_marker_selection,
+    run_nested_test,
+    run_outlier_detection,
+    run_power_analysis,
+    run_rm_mixed_anova,
+    run_two_way_anova,
+    run_upset_analysis,
+)
+from backend.stats.regression import (
+    run_logistic_regression,
+    run_ols_regression,
+    run_roc_auc,
+)
+from backend.stats.survival import (
+    run_cox_ph,
+    run_kaplan_meier,
+    run_log_rank,
+)
+
+BioAnalysisType = Literal[
+    "dose_response",
+    "standard_curve",
+    "enzyme_kinetics",
+    "growth_curve",
+    "qpcr",
+    "plate",
+    "kaplan_meier",
+    "log_rank",
+    "cox_ph",
+    "ols_regression",
+    "logistic_regression",
+    "roc_auc",
+    "kmeans",
+    "tsne",
+    "gsea_ora",
+    "gsea_preranked",
+    "drug_synergy",
+    "nested_test",
+    "two_way_anova",
+    "rm_mixed_anova",
+    "bland_altman",
+    "deming_regression",
+    "outlier_detection",
+    "power_analysis",
+    "upset",
+    "cytometry_gate",
+    "marker_selection",
+]
+
+BIO_ENDPOINT_PATHS: dict[str, str] = {
+    "dose_response": "/api/bio/dose-response",
+    "standard_curve": "/api/bio/standard-curve",
+    "enzyme_kinetics": "/api/bio/enzyme-kinetics",
+    "growth_curve": "/api/bio/growth-curve",
+    "qpcr": "/api/bio/qpcr",
+    "plate": "/api/bio/plate",
+    "kaplan_meier": "/api/bio/survival/kaplan-meier",
+    "log_rank": "/api/bio/survival/log-rank",
+    "cox_ph": "/api/bio/survival/cox",
+    "ols_regression": "/api/bio/regression/ols",
+    "logistic_regression": "/api/bio/regression/logistic",
+    "roc_auc": "/api/bio/roc",
+    "kmeans": "/api/bio/cluster/kmeans",
+    "tsne": "/api/bio/cluster/tsne",
+    "gsea_ora": "/api/bio/gsea/ora",
+    "gsea_preranked": "/api/bio/gsea/preranked",
+    "drug_synergy": "/api/bio/synergy",
+    "nested_test": "/api/bio/stats/nested",
+    "two_way_anova": "/api/bio/stats/two-way-anova",
+    "rm_mixed_anova": "/api/bio/stats/rm-mixed",
+    "bland_altman": "/api/bio/stats/bland-altman",
+    "deming_regression": "/api/bio/stats/deming",
+    "outlier_detection": "/api/bio/stats/outliers",
+    "power_analysis": "/api/bio/stats/power",
+    "upset": "/api/bio/upset",
+    "cytometry_gate": "/api/bio/cytometry",
+    "marker_selection": "/api/bio/markers",
+}
+
+
+class BioAnalysisRequest(BaseModel):
+    """Generic request payload shared across all /api/bio/* routes."""
+
+    dataset_id: Optional[str] = None
+    filter_state: FilterState = Field(default_factory=FilterState)
+    params: dict[str, Any] = Field(default_factory=dict)
+    plot_params: dict[str, Any] = Field(default_factory=dict)
+    include_plot: bool = True
+    include_code: bool = True
+
+
+# ---------------------------------------------------------------------------
+# Unified Dispatch Engine (Local FastAPI + Browser Pyodide 1:1 Parity)
+# ---------------------------------------------------------------------------
+
+
+def dispatch_bio_analysis(
+    analysis_type: str,
+    df: Optional[pd.DataFrame],
+    params: Mapping[str, Any],
+    *,
+    runtime_mode: RuntimeMode = "local",
+    plot_params: Optional[Mapping[str, Any]] = None,
+    include_plot: bool = True,
+    include_code: bool = True,
+) -> dict[str, Any]:
+    """Execute any v3 scientific analysis, attaching publication Plotly figure + Python snippet."""
+    mode = validate_runtime_mode(runtime_mode)
+    p = dict(params or {})
+    pp = dict(plot_params or {})
+
+    def _need_df() -> pd.DataFrame:
+        if df is None:
+            raise BioAssayError(f"Analysis {analysis_type!r} requires an active dataset.")
+        return df
+
+    plot_obj = None
+
+    if analysis_type == "dose_response":
+        res = fit_dose_response(
+            _need_df(),
+            dose_col=p.get("dose_col", ""),
+            response_col=p.get("response_col", ""),
+            group_col=p.get("group_col"),
+            model=p.get("model", "4pl"),
+            dose_is_log10=bool(p.get("dose_is_log10", False)),
+            bottom_fixed=p.get("bottom_fixed"),
+            top_fixed=p.get("top_fixed"),
+        )
+        if include_plot:
+            plot_obj = build_dose_response_plot(res, pp)
+    elif analysis_type == "standard_curve":
+        res = fit_standard_curve(
+            _need_df(),
+            conc_col=p.get("conc_col", ""),
+            signal_col=p.get("signal_col", ""),
+            sample_type_col=p.get("sample_type_col"),
+            standard_label=p.get("standard_label", "standard"),
+            unknown_label=p.get("unknown_label", "unknown"),
+            sample_id_col=p.get("sample_id_col"),
+            dilution_col=p.get("dilution_col"),
+            default_dilution=float(p.get("default_dilution", 1.0)),
+            model=p.get("model", "4pl"),
+            weighting=p.get("weighting", "none"),
+            cv_flag_pct=float(p.get("cv_flag_pct", 20.0)),
+        )
+        if include_plot:
+            plot_obj = build_standard_curve_plot(res, pp)
+    elif analysis_type == "enzyme_kinetics":
+        res = fit_enzyme_kinetics(
+            _need_df(),
+            substrate_col=p.get("substrate_col", ""),
+            velocity_col=p.get("velocity_col", ""),
+            group_col=p.get("group_col"),
+            model=p.get("model", "michaelis_menten"),
+            enzyme_conc=p.get("enzyme_conc"),
+        )
+        if include_plot:
+            plot_obj = build_enzyme_kinetics_plot(res, pp)
+    elif analysis_type == "growth_curve":
+        res = fit_growth_curve(
+            _need_df(),
+            time_col=p.get("time_col", ""),
+            value_col=p.get("value_col", ""),
+            group_col=p.get("group_col"),
+            model=p.get("model", "gompertz"),
+            y_scale=p.get("y_scale", "ln"),
+        )
+        if include_plot:
+            plot_obj = build_growth_curve_plot(res, pp)
+    elif analysis_type == "qpcr":
+        res = run_qpcr_ddct(
+            _need_df(),
+            sample_col=p.get("sample_col", ""),
+            group_col=p.get("group_col", ""),
+            gene_col=p.get("gene_col", ""),
+            ct_col=p.get("ct_col", ""),
+            reference_genes=p.get("reference_genes") or [],
+            calibrator_group=p.get("calibrator_group", ""),
+            method=p.get("method", "livak"),
+            efficiencies=p.get("efficiencies"),
+            replicate_sd_threshold=float(p.get("replicate_sd_threshold", 0.5)),
+            ct_max=float(p.get("ct_max", 40.0)),
+        )
+        if include_plot:
+            plot_obj = build_qpcr_plot(res, pp)
+    elif analysis_type == "plate":
+        res = analyze_plate(
+            _need_df(),
+            well_col=p.get("well_col"),
+            value_col=p.get("value_col"),
+            plate_format=p.get("plate_format"),
+            layout=p.get("layout"),
+            role_col=p.get("role_col"),
+            group_col=p.get("group_col"),
+            sample_id_col=p.get("sample_id_col"),
+            blank_method=p.get("blank_method", "mean"),
+            cv_flag_pct=float(p.get("cv_flag_pct", 20.0)),
+        )
+        if include_plot:
+            plot_obj = build_plate_heatmap_plot(res, pp)
+    elif analysis_type == "kaplan_meier":
+        res = run_kaplan_meier(
+            _need_df(),
+            time_col=p.get("time_col", ""),
+            event_col=p.get("event_col", ""),
+            group_col=p.get("group_col"),
+            event_value=p.get("event_value"),
+            alpha=float(p.get("alpha", 0.05)),
+            n_at_risk_ticks=int(p.get("n_at_risk_ticks", 6)),
+            log_rank_method=p.get("log_rank_method", "mantel_cox"),
+        )
+        if include_plot:
+            plot_obj = build_kaplan_meier_plot(res, pp)
+    elif analysis_type == "log_rank":
+        res = run_log_rank(
+            _need_df(),
+            time_col=p.get("time_col", ""),
+            event_col=p.get("event_col", ""),
+            group_col=p.get("group_col", ""),
+            event_value=p.get("event_value"),
+            weight_type=p.get("weight_type", "mantel_cox"),
+        )
+    elif analysis_type == "cox_ph":
+        res = run_cox_ph(
+            _need_df(),
+            time_col=p.get("time_col", ""),
+            event_col=p.get("event_col", ""),
+            covariate_cols=p.get("covariate_cols") or [],
+            event_value=p.get("event_value"),
+            ties=p.get("ties", "efron"),
+            alpha=float(p.get("alpha", 0.05)),
+        )
+    elif analysis_type == "ols_regression":
+        res = run_ols_regression(
+            _need_df(),
+            target_col=p.get("target_col", ""),
+            feature_cols=p.get("feature_cols") or [],
+            include_intercept=bool(p.get("include_intercept", True)),
+            alpha=float(p.get("alpha", 0.05)),
+        )
+        if include_plot:
+            plot_obj = build_regression_diagnostics_plot(res, pp)
+    elif analysis_type == "logistic_regression":
+        res = run_logistic_regression(
+            _need_df(),
+            target_col=p.get("target_col", ""),
+            feature_cols=p.get("feature_cols") or [],
+            positive_class=p.get("positive_class"),
+            threshold=float(p.get("threshold", 0.5)),
+            alpha=float(p.get("alpha", 0.05)),
+        )
+    elif analysis_type == "roc_auc":
+        res = run_roc_auc(
+            _need_df(),
+            label_col=p.get("label_col", ""),
+            score_cols=p.get("score_cols") or [],
+            positive_class=p.get("positive_class"),
+            alpha=float(p.get("alpha", 0.05)),
+        )
+        if include_plot:
+            plot_obj = build_roc_curve_plot(res, pp)
+    elif analysis_type == "kmeans":
+        res = run_kmeans(
+            _need_df(),
+            feature_cols=p.get("feature_cols") or [],
+            k=int(p.get("k", 3)),
+            k_max=p.get("k_max"),
+            standardize=bool(p.get("standardize", True)),
+            n_init=int(p.get("n_init", 10)),
+            seed=int(p.get("seed", RANDOM_SEED)),
+            compute_silhouette=bool(p.get("compute_silhouette", True)),
+            runtime_mode=mode,
+        )
+        if include_plot:
+            plot_obj = build_kmeans_plot(res, pp)
+    elif analysis_type == "tsne":
+        d_active = _need_df()
+        res = run_tsne(
+            d_active,
+            feature_cols=p.get("feature_cols") or [],
+            perplexity=float(p.get("perplexity", 30.0)),
+            n_iter=int(p.get("n_iter", 500)),
+            learning_rate=float(p.get("learning_rate", 200.0)),
+            standardize=bool(p.get("standardize", True)),
+            init=p.get("init", "pca"),
+            seed=int(p.get("seed", RANDOM_SEED)),
+            runtime_mode=mode,
+        )
+        if include_plot:
+            color_col = p.get("color_col")
+            color_vals = None
+            if color_col and color_col in d_active.columns:
+                idx_list = res["row_indices"]
+                color_vals = [str(d_active.loc[i, color_col]) if i in d_active.index else "" for i in idx_list]
+            plot_obj = build_tsne_plot(res, pp, color_values=color_vals)
+    elif analysis_type == "gsea_ora":
+        gene_list = p.get("gene_list")
+        bg_genes = p.get("background_genes")
+        if gene_list is None and df is not None and p.get("gene_col"):
+            gene_list = df[p["gene_col"]].dropna().astype(str).tolist()
+        res = run_ora(
+            gene_list=gene_list or [],
+            gmt_text=p.get("gmt_text", ""),
+            background_genes=bg_genes,
+            min_set_size=int(p.get("min_set_size", 5)),
+            max_set_size=int(p.get("max_set_size", 500)),
+            uppercase=bool(p.get("uppercase", True)),
+        )
+        if include_plot:
+            plot_obj = build_gsea_plot(res, pp)
+    elif analysis_type == "gsea_preranked":
+        res = run_preranked_gsea(
+            _need_df(),
+            gene_col=p.get("gene_col", ""),
+            score_col=p.get("score_col", ""),
+            gmt_text=p.get("gmt_text", ""),
+            weight_p=float(p.get("weight_p", 1.0)),
+            n_perm=int(p.get("n_perm", 1000)),
+            min_set_size=int(p.get("min_set_size", 5)),
+            max_set_size=int(p.get("max_set_size", 500)),
+            seed=int(p.get("seed", RANDOM_SEED)),
+            uppercase=bool(p.get("uppercase", True)),
+            runtime_mode=mode,
+        )
+        if include_plot:
+            plot_obj = build_gsea_plot(res, pp)
+    elif analysis_type == "drug_synergy":
+        res = run_drug_synergy(
+            _need_df(),
+            conc_a_col=p.get("conc_a_col", ""),
+            conc_b_col=p.get("conc_b_col", ""),
+            response_col=p.get("response_col", ""),
+            response_type=p.get("response_type", "inhibition"),
+            response_scale=p.get("response_scale", "percent"),
+        )
+        if include_plot:
+            plot_obj = build_synergy_plot(res, pp)
+    elif analysis_type == "nested_test":
+        res = run_nested_test(
+            _need_df(),
+            value_col=p.get("value_col", ""),
+            group_col=p.get("group_col", ""),
+            replicate_col=p.get("replicate_col", ""),
+            alpha=float(p.get("alpha", 0.05)),
+        )
+        if include_plot:
+            plot_obj = build_superplot_figure(res, pp)
+    elif analysis_type == "two_way_anova":
+        res = run_two_way_anova(
+            _need_df(),
+            value_col=p.get("value_col", ""),
+            factor_a_col=p.get("factor_a_col", ""),
+            factor_b_col=p.get("factor_b_col", ""),
+            anova_type=int(p.get("anova_type", 2)),
+            posthoc=p.get("posthoc", "sidak"),
+            control_group=p.get("control_group"),
+        )
+    elif analysis_type == "rm_mixed_anova":
+        res = run_rm_mixed_anova(
+            _need_df(),
+            value_col=p.get("value_col", ""),
+            subject_col=p.get("subject_col", ""),
+            within_col=p.get("within_col", ""),
+        )
+    elif analysis_type == "bland_altman":
+        res = run_bland_altman(
+            _need_df(),
+            method_a_col=p.get("method_a_col", ""),
+            method_b_col=p.get("method_b_col", ""),
+            difference_mode=p.get("difference_mode", "absolute"),
+            alpha=float(p.get("alpha", 0.05)),
+        )
+        if include_plot:
+            plot_obj = build_bland_altman_plot(res, pp)
+    elif analysis_type == "deming_regression":
+        res = run_deming_regression(
+            _need_df(),
+            x_col=p.get("x_col", ""),
+            y_col=p.get("y_col", ""),
+            error_ratio=float(p.get("error_ratio", 1.0)),
+            alpha=float(p.get("alpha", 0.05)),
+        )
+    elif analysis_type == "outlier_detection":
+        res = run_outlier_detection(
+            _need_df(),
+            value_col=p.get("value_col", ""),
+            method=p.get("method", "rout"),
+            alpha=float(p.get("alpha", 0.05)),
+            q_fdr=float(p.get("q_fdr", 0.01)),
+            max_outliers=p.get("max_outliers"),
+            x_col=p.get("x_col"),
+        )
+    elif analysis_type == "power_analysis":
+        res = run_power_analysis(
+            test_type=p.get("test_type", "two_sample_t"),
+            solve_for=p.get("solve_for", "sample_size"),
+            effect_size=p.get("effect_size"),
+            alpha=float(p.get("alpha", 0.05)),
+            power=p.get("power", 0.80),
+            n_per_group=p.get("n_per_group"),
+            k_groups=int(p.get("k_groups", 3)),
+            ratio=float(p.get("ratio", 1.0)),
+            alternative=p.get("alternative", "two-sided"),
+            p1=p.get("p1"),
+            p2=p.get("p2"),
+            pilot_df=df,
+            pilot_value_col=p.get("pilot_value_col"),
+            pilot_group_col=p.get("pilot_group_col"),
+        )
+        if include_plot:
+            plot_obj = build_power_curve_plot(res, pp)
+    elif analysis_type == "upset":
+        res = run_upset_analysis(
+            _need_df(),
+            set_cols=p.get("set_cols") or [],
+            max_intersections=int(p.get("max_intersections", 30)),
+        )
+        if include_plot:
+            plot_obj = build_upset_plot(res, pp)
+    elif analysis_type == "cytometry_gate":
+        res = run_cytometry_gate(
+            _need_df(),
+            x_col=p.get("x_col", ""),
+            y_col=p.get("y_col", ""),
+            transform=p.get("transform", "arcsinh"),
+            cofactor=float(p.get("cofactor", 5.0)),
+            gate_type=p.get("gate_type", "rect"),
+            rect_bounds=p.get("rect_bounds"),
+            polygon_vertices=p.get("polygon_vertices"),
+            grid_bins=int(p.get("grid_bins", 40)),
+        )
+        if include_plot:
+            plot_obj = build_cytometry_plot(res, pp)
+    elif analysis_type == "marker_selection":
+        res = run_marker_selection(
+            _need_df(),
+            group_col=p.get("group_col", ""),
+            group_a=p.get("group_a", ""),
+            group_b=p.get("group_b", ""),
+            feature_cols=p.get("feature_cols") or [],
+        )
+    else:
+        raise BioAssayError(f"Unsupported scientific analysis type {analysis_type!r}.")
+
+    if plot_obj is not None:
+        res["plot"] = sanitize_json(plot_obj.model_dump())
+    if include_code:
+        res["python_code"] = generate_bio_python_snippet(analysis_type, p)
+    return sanitize_json(res)
+
+
+# ---------------------------------------------------------------------------
+# Standalone Reproducible Python Codegen Emitters (Zero backend.* Imports)
+# ---------------------------------------------------------------------------
+
+
+def generate_bio_python_snippet(analysis_type: str, params: Mapping[str, Any]) -> str:
+    """Emit standalone, repr()-quoted Python reproducing the scientific analysis on `df_filtered`.
+
+    Imports ONLY standard scientific libraries (`math`, `numpy`, `pandas`, `scipy`, `statsmodels`)
+    and assigns deterministic key outputs to `bio_result` for automated `runpy` parity verification.
+    """
+    p = dict(params or {})
+
+    if analysis_type == "dose_response":
+        dose_col = str(p.get("dose_col", ""))
+        resp_col = str(p.get("response_col", ""))
+        model = str(p.get("model", "4pl"))
+        dose_is_log10 = bool(p.get("dose_is_log10", False))
+        lines = [
+            f"# Reproducible {model.upper()} Dose-Response Curve Fit",
+            "import numpy as np",
+            "import pandas as pd",
+            "from scipy import optimize",
+            f"_x = pd.to_numeric(df_filtered[{dose_col!r}], errors='coerce').to_numpy(dtype=float)",
+            f"_y = pd.to_numeric(df_filtered[{resp_col!r}], errors='coerce').to_numpy(dtype=float)",
+            (
+                "_m = np.isfinite(_x) & np.isfinite(_y)\n_lx, _yv = _x[_m], _y[_m]"
+                if dose_is_log10
+                else "_m = np.isfinite(_x) & (_x > 0) & np.isfinite(_y)\n_lx, _yv = np.log10(_x[_m]), _y[_m]"
+            ),
+            "_ord = np.argsort(_lx); _dec = np.median(_yv[_ord[:max(1, len(_yv)//4)]]) >= np.median(_yv[_ord[-max(1, len(_yv)//4):]])",
+            "_ymid = 0.5 * (np.min(_yv) + np.max(_yv)); _c0 = float(_lx[_ord[int(np.argmin(np.abs(_yv[_ord] - _ymid)))]])",
+        ]
+        if model == "4pl":
+            lines.extend(
+                [
+                    "def _f(th, lx): return th[0] + (th[1] - th[0]) / (1.0 + np.power(10.0, np.clip((lx - th[2]) * th[3], -300, 300)))",
+                    "_res = optimize.least_squares(lambda th: _f(th, _lx) - _yv, [float(np.min(_yv)), float(np.max(_yv)), _c0, 1.2 if _dec else -1.2], method='trf', ftol=1e-12, xtol=1e-12, gtol=1e-12)",
+                    "_b, _t, _lc, _h = [float(v) for v in _res.x]",
+                    "if _b > _t: _b, _t, _h = _t, _b, -_h",
+                    "bio_result = {'bottom': _b, 'top': _t, 'log10_ec50': _lc, 'ec50': float(10.0 ** _lc), 'hill_slope': _h}",
+                ]
+            )
+        else:
+            lines.extend(
+                [
+                    "def _f(th, lx): return th[0] + (th[1] - th[0]) / np.power(1.0 + np.power(10.0, np.clip((lx - th[2]) * th[3], -200, 200)), th[4])",
+                    "_lb = [float(np.min(_yv))-5*max(float(np.ptp(_yv)),1e-6), float(np.min(_yv))-5*max(float(np.ptp(_yv)),1e-6), float(np.min(_lx))-4*max(float(np.ptp(_lx)),1.0), -20.0, 0.05]",
+                    "_ub = [float(np.max(_yv))+5*max(float(np.ptp(_yv)),1e-6), float(np.max(_yv))+5*max(float(np.ptp(_yv)),1e-6), float(np.max(_lx))+4*max(float(np.ptp(_lx)),1.0), 20.0, 20.0]",
+                    "_res = optimize.least_squares(lambda th: _f(th, _lx) - _yv, [float(np.min(_yv)), float(np.max(_yv)), _c0, 1.2 if _dec else -1.2, 1.0], bounds=(_lb, _ub), method='trf', ftol=1e-12, xtol=1e-12, gtol=1e-12)",
+                    "_b, _t, _lc, _h, _s = [float(v) for v in _res.x]",
+                    "_ec50 = float((10.0 ** _lc) * (((2.0 ** (1.0 / _s)) - 1.0) ** (1.0 / _h)))",
+                    "bio_result = {'bottom': _b, 'top': _t, 'inflection_c': float(10.0 ** _lc), 'ec50': _ec50, 'hill_slope': _h, 'asymmetry': _s}",
+                ]
+            )
+        return "\n".join(lines) + "\n"
+
+    if analysis_type == "standard_curve":
+        conc_col = str(p.get("conc_col", ""))
+        sig_col = str(p.get("signal_col", ""))
+        model = str(p.get("model", "linear"))
+        dil = float(p.get("default_dilution", 1.0))
+        lines = [
+            f"# Reproducible Standard Curve ({model.upper()}) & Back-Calculation",
+            "import numpy as np",
+            "import pandas as pd",
+            "from scipy import optimize",
+            f"_c = pd.to_numeric(df_filtered[{conc_col!r}], errors='coerce').to_numpy(dtype=float)",
+            f"_y = pd.to_numeric(df_filtered[{sig_col!r}], errors='coerce').to_numpy(dtype=float)",
+            f"_dil = {dil!r}",
+            "_sm = np.isfinite(_c) & np.isfinite(_y)" + (" & (_c > 0)" if model in ("4pl", "5pl") else ""),
+            "_um = (~np.isfinite(_c)) & np.isfinite(_y)",
+        ]
+        if model == "linear":
+            lines.extend(
+                [
+                    "_slope, _int = np.polyfit(_c[_sm], _y[_sm], 1)",
+                    "_bc = ((_y[_um] - _int) / _slope) * _dil",
+                    "bio_result = {'slope': float(_slope), 'intercept': float(_int), 'unknown_adjusted': _bc.tolist()}",
+                ]
+            )
+        elif model == "quadratic":
+            lines.extend(
+                [
+                    "_a, _b, _cc = np.polyfit(_c[_sm], _y[_sm], 2)",
+                    "bio_result = {'a': float(_a), 'b': float(_b), 'c': float(_cc)}",
+                ]
+            )
+        else:
+            lines.extend(
+                [
+                    "_lx = np.log10(_c[_sm]); _sy = _y[_sm]",
+                    "def _f4(th, lx): return th[0] + (th[1] - th[0]) / (1.0 + np.power(10.0, np.clip((lx - th[2]) * th[3], -300, 300)))",
+                    "_res = optimize.least_squares(lambda th: _f4(th, _lx) - _sy, [float(np.min(_sy)), float(np.max(_sy)), float(np.median(_lx)), -1.0], method='trf', ftol=1e-12, xtol=1e-12, gtol=1e-12)",
+                    "_b, _t, _lc, _h = [float(v) for v in _res.x]",
+                    "_bc = [float((10.0 ** (_lc + np.log10((_t - _b) / (yv - _b) - 1.0) / _h)) * _dil) for yv in _y[_um] if (_t - _b) / (yv - _b) > 1.0]",
+                    "bio_result = {'bottom': _b, 'top': _t, 'ec50': float(10.0 ** _lc), 'hill_slope': _h, 'unknown_adjusted': _bc}",
+                ]
+            )
+        return "\n".join(lines) + "\n"
+
+    if analysis_type == "enzyme_kinetics":
+        s_col = str(p.get("substrate_col", ""))
+        v_col = str(p.get("velocity_col", ""))
+        model = str(p.get("model", "michaelis_menten"))
+        lines = [
+            f"# Reproducible Enzyme Kinetics ({model})",
+            "import numpy as np",
+            "import pandas as pd",
+            "from scipy import optimize",
+            f"_s = pd.to_numeric(df_filtered[{s_col!r}], errors='coerce').to_numpy(dtype=float)",
+            f"_v = pd.to_numeric(df_filtered[{v_col!r}], errors='coerce').to_numpy(dtype=float)",
+            "_m = np.isfinite(_s) & (_s >= 0) & np.isfinite(_v); _s, _v = _s[_m], _v[_m]",
+        ]
+        if model == "michaelis_menten":
+            lines.extend(
+                [
+                    "_res = optimize.least_squares(lambda th: (th[0] * _s / (th[1] + _s)) - _v, [float(np.max(_v))*1.1, float(np.median(_s[_s>0]))], bounds=([1e-12, 1e-12], [np.inf, np.inf]), method='trf', ftol=1e-13, xtol=1e-13, gtol=1e-13)",
+                    "bio_result = {'vmax': float(_res.x[0]), 'km': float(_res.x[1])}",
+                ]
+            )
+        else:
+            lines.extend(
+                [
+                    "_res = optimize.least_squares(lambda th: (th[0] * (_s ** th[2]) / ((th[1] ** th[2]) + (_s ** th[2]))) - _v, [float(np.max(_v))*1.1, float(np.median(_s[_s>0])), 2.0], bounds=([1e-12, 1e-12, 0.1], [np.inf, np.inf, 10.0]), method='trf', ftol=1e-13, xtol=1e-13, gtol=1e-13)",
+                    "bio_result = {'vmax': float(_res.x[0]), 'k_half': float(_res.x[1]), 'hill_n': float(_res.x[2])}",
+                ]
+            )
+        return "\n".join(lines) + "\n"
+
+    if analysis_type == "growth_curve":
+        t_col = str(p.get("time_col", ""))
+        v_col = str(p.get("value_col", ""))
+        model = str(p.get("model", "gompertz"))
+        lines = [
+            f"# Reproducible Zwietering (1990) Modified {model.title()} Growth Curve",
+            "import math, numpy as np, pandas as pd",
+            "from scipy import optimize",
+            f"_t = pd.to_numeric(df_filtered[{t_col!r}], errors='coerce').to_numpy(dtype=float)",
+            f"_y = pd.to_numeric(df_filtered[{v_col!r}], errors='coerce').to_numpy(dtype=float)",
+            "_m = np.isfinite(_t) & np.isfinite(_y); _ord = np.argsort(_t[_m]); _t, _y = _t[_m][_ord], _y[_m][_ord]",
+            (
+                "def _fg(th, t): return th[0] + th[1] * np.exp(-np.exp((th[2] * math.e / max(th[1], 1e-12)) * (th[3] - t) + 1.0))"
+                if model == "gompertz"
+                else "def _fg(th, t): return th[0] + th[1] / (1.0 + np.exp((4.0 * th[2] / max(th[1], 1e-12)) * (th[3] - t) + 2.0))"
+            ),
+            "_a0 = max(float(np.max(_y) - np.min(_y)), 1e-4); _tspan = max(float(_t[-1] - _t[0]), 1e-4)",
+            "_res = optimize.least_squares(lambda th: _fg(th, _t) - _y, [float(_y[0]), _a0, _a0 / (0.3 * _tspan), float(_t[0] + 0.1 * _tspan)], bounds=([-np.inf, 1e-9, 1e-9, -np.inf], [np.inf, np.inf, np.inf, np.inf]), method='trf', ftol=1e-12, xtol=1e-12, gtol=1e-12)",
+            "_y0, _a, _mu, _lam = [float(v) for v in _res.x]",
+            "bio_result = {'y0': _y0, 'amplitude_a': _a, 'carrying_capacity_k': _y0 + _a, 'mu_max': _mu, 'lag_phase_lambda': _lam, 'doubling_time': math.log(2.0) / _mu, 'auc_empirical': float(np.trapezoid(_y, _t))}",
+        ]
+        return "\n".join(lines) + "\n"
+
+    if analysis_type == "qpcr":
+        s_col = str(p.get("sample_col", ""))
+        g_col = str(p.get("group_col", ""))
+        gn_col = str(p.get("gene_col", ""))
+        ct_col = str(p.get("ct_col", ""))
+        refs = list(p.get("reference_genes") or [])
+        cal = str(p.get("calibrator_group", ""))
+        method = str(p.get("method", "livak"))
+        effs = dict(p.get("efficiencies") or {})
+        lines = [
+            f"# Reproducible qPCR ({method.title()}) Relative Quantification",
+            "import math, numpy as np, pandas as pd",
+            f"_refs = {refs!r}; _cal = {cal!r}; _effs = {effs!r}",
+            f"_w = pd.DataFrame({{'s': df_filtered[{s_col!r}].astype(str).str.strip(), 'g': df_filtered[{g_col!r}].astype(str).str.strip(), 'gn': df_filtered[{gn_col!r}].astype(str).str.strip(), 'ct': pd.to_numeric(df_filtered[{ct_col!r}], errors='coerce')}}).dropna()",
+            "_piv = _w.groupby(['s', 'g', 'gn'], as_index=False)['ct'].mean().pivot(index=['s', 'g'], columns='gn', values='ct').reset_index()",
+            "_tgts = [c for c in _piv.columns if c not in ('s', 'g') and c not in _refs]",
+            "_out = []",
+            "for _tgt in _tgts:",
+            "    _sub = _piv.dropna(subset=[_tgt] + _refs).copy()",
+            "    _ref_m = _sub[_refs].mean(axis=1); _dct = _sub[_tgt] - _ref_m",
+            "    _cal_m = _sub['g'] == _cal",
+            "    _cal_dct = float(_dct[_cal_m].mean())",
+            "    _cal_tgt = float(_sub.loc[_cal_m, _tgt].mean())",
+            "    _cal_refs = {r: float(_sub.loc[_cal_m, r].mean()) for r in _refs}",
+            "    for _, _row in _sub.iterrows():",
+            (
+                "        _ddct = float((_row[_tgt] - np.mean([_row[r] for r in _refs])) - _cal_dct); _fc = float(2.0 ** (-_ddct))"
+                if method == "livak"
+                else "        _et = float(_effs.get(_tgt, 2.0)); _num = _et ** (_cal_tgt - float(_row[_tgt])); _den = math.exp(sum(math.log(float(_effs.get(r, 2.0))) * (_cal_refs[r] - float(_row[r])) for r in _refs) / len(_refs)); _fc = float(_num / _den); _ddct = -math.log2(_fc)"
+            ),
+            "        _out.append({'gene': _tgt, 'sample_id': _row['s'], 'group': _row['g'], 'ddct': _ddct, 'fold_change': _fc})",
+            "bio_result = {'sample_results': _out}",
+        ]
+        return "\n".join(lines) + "\n"
+
+    if analysis_type == "plate":
+        w_col = p.get("well_col")
+        v_col = p.get("value_col")
+        r_col = p.get("role_col")
+        lines = [
+            "# Reproducible 96/384-Well Plate QC (Z'-factor & SSMD)",
+            "import math, numpy as np, pandas as pd",
+            f"_vals = pd.to_numeric(df_filtered[{v_col!r}], errors='coerce').to_numpy(dtype=float)",
+            f"_roles = df_filtered[{r_col!r}].astype(str).str.strip().str.lower().to_numpy()" if r_col else "_roles = np.full(len(_vals), 'sample')",
+            "_pos = _vals[(_roles == 'pos_ctrl') & np.isfinite(_vals)]",
+            "_neg = _vals[(_roles == 'neg_ctrl') & np.isfinite(_vals)]",
+            "_zp = float(1.0 - 3.0 * (np.std(_pos, ddof=1) + np.std(_neg, ddof=1)) / abs(np.mean(_pos) - np.mean(_neg))) if (len(_pos) >= 2 and len(_neg) >= 2) else None",
+            "_ssmd = float((np.mean(_pos) - np.mean(_neg)) / math.sqrt(np.var(_pos, ddof=1) + np.var(_neg, ddof=1))) if (len(_pos) >= 2 and len(_neg) >= 2) else None",
+            f"bio_result = {{'well_col': {w_col!r}, 'z_prime': _zp, 'ssmd': _ssmd}}",
+        ]
+        return "\n".join(lines) + "\n"
+
+    if analysis_type in ("kaplan_meier", "log_rank"):
+        t_col = str(p.get("time_col", ""))
+        e_col = str(p.get("event_col", ""))
+        g_col = p.get("group_col")
+        wt = str(p.get("log_rank_method", p.get("weight_type", "mantel_cox")))
+        sm_wt = {"mantel_cox": None, "gehan_breslow": "gb", "tarone_ware": "tw"}.get(wt)
+        lines = [
+            "# Reproducible Kaplan-Meier & Log-Rank Survival Analysis (statsmodels.duration)",
+            "import numpy as np, pandas as pd",
+            "from statsmodels.duration.survfunc import SurvfuncRight, survdiff",
+            f"_t = pd.to_numeric(df_filtered[{t_col!r}], errors='coerce').to_numpy(dtype=float)",
+            f"_e = pd.to_numeric(df_filtered[{e_col!r}], errors='coerce').to_numpy(dtype=float)",
+            "_m = np.isfinite(_t) & (_t >= 0) & np.isfinite(_e)",
+        ]
+        if g_col:
+            lines.extend(
+                [
+                    f"_g = df_filtered[{g_col!r}].astype(str).to_numpy()",
+                    "_m = _m & df_filtered[" + repr(g_col) + "].notna().to_numpy()",
+                    f"_chi2, _p = survdiff(_t[_m], _e[_m].astype(int), _g[_m], weight_type={sm_wt!r})",
+                    "_meds = {grp: float(SurvfuncRight(_t[_m & (_g == grp)], _e[_m & (_g == grp)].astype(int)).quantile(0.5)) for grp in dict.fromkeys(_g[_m].tolist())}",
+                    "bio_result = {'medians': _meds, 'log_rank_chi2': float(_chi2), 'log_rank_p': float(_p)}",
+                ]
+            )
+        else:
+            lines.extend(
+                [
+                    "_km = SurvfuncRight(_t[_m], _e[_m].astype(int))",
+                    "bio_result = {'median_survival': float(_km.quantile(0.5))}",
+                ]
+            )
+        return "\n".join(lines) + "\n"
+
+    if analysis_type == "cox_ph":
+        t_col = str(p.get("time_col", ""))
+        e_col = str(p.get("event_col", ""))
+        covs = list(p.get("covariate_cols") or [])
+        ties = str(p.get("ties", "efron"))
+        lines = [
+            f"# Reproducible Cox Proportional Hazards Regression (ties={ties!r})",
+            "import numpy as np, pandas as pd",
+            "from statsmodels.duration.hazard_regression import PHReg",
+            f"_covs = {covs!r}",
+            f"_sub = df_filtered[[{t_col!r}, {e_col!r}] + _covs].dropna().copy()",
+            f"_t = pd.to_numeric(_sub[{t_col!r}], errors='coerce').to_numpy(dtype=float)",
+            f"_e = pd.to_numeric(_sub[{e_col!r}], errors='coerce').to_numpy(dtype=int)",
+            "_X = pd.get_dummies(_sub[_covs], drop_first=True, dtype=float)",
+            f"_res = PHReg(_t, _X.to_numpy(dtype=float), status=_e, ties={ties!r}).fit()",
+            "bio_result = {'terms': _X.columns.tolist(), 'params': _res.params.tolist(), 'hr': np.exp(_res.params).tolist(), 'pvalues': _res.pvalues.tolist()}",
+        ]
+        return "\n".join(lines) + "\n"
+
+    if analysis_type == "ols_regression":
+        y_col = str(p.get("target_col", ""))
+        f_cols = list(p.get("feature_cols") or [])
+        inc_int = bool(p.get("include_intercept", True))
+        lines = [
+            "# Reproducible OLS Linear Regression with Diagnostics (statsmodels)",
+            "import numpy as np, pandas as pd, statsmodels.api as sm",
+            "from statsmodels.stats.outliers_influence import OLSInfluence",
+            f"_fcols = {f_cols!r}",
+            f"_sub = df_filtered[[{y_col!r}] + _fcols].dropna().copy()",
+            f"_y = pd.to_numeric(_sub[{y_col!r}], errors='coerce').to_numpy(dtype=float)",
+            "_X = pd.get_dummies(_sub[_fcols], drop_first=True, dtype=float)",
+            "if " + repr(inc_int) + ": _X.insert(0, 'Intercept', 1.0)",
+            "_fit = sm.OLS(_y, _X.to_numpy(dtype=float)).fit()",
+            "_infl = OLSInfluence(_fit)",
+            "bio_result = {'terms': _X.columns.tolist(), 'params': _fit.params.tolist(), 'r2': float(_fit.rsquared), 'adj_r2': float(_fit.rsquared_adj), 'max_cooks_d': float(np.max(_infl.cooks_distance[0]))}",
+        ]
+        return "\n".join(lines) + "\n"
+
+    if analysis_type == "logistic_regression":
+        y_col = str(p.get("target_col", ""))
+        f_cols = list(p.get("feature_cols") or [])
+        lines = [
+            "# Reproducible Binary Logistic Regression (statsmodels)",
+            "import numpy as np, pandas as pd, statsmodels.api as sm",
+            f"_fcols = {f_cols!r}",
+            f"_sub = df_filtered[[{y_col!r}] + _fcols].dropna().copy()",
+            f"_y = pd.to_numeric(_sub[{y_col!r}], errors='coerce').to_numpy(dtype=float)",
+            "_X = pd.get_dummies(_sub[_fcols], drop_first=True, dtype=float); _X.insert(0, 'Intercept', 1.0)",
+            "_fit = sm.Logit(_y, _X.to_numpy(dtype=float)).fit(disp=False)",
+            "bio_result = {'terms': _X.columns.tolist(), 'params': _fit.params.tolist(), 'odds_ratios': np.exp(_fit.params).tolist(), 'mcfadden_r2': float(_fit.prsquared)}",
+        ]
+        return "\n".join(lines) + "\n"
+
+    if analysis_type == "roc_auc":
+        l_col = str(p.get("label_col", ""))
+        s_cols = list(p.get("score_cols") or [])
+        lines = [
+            "# Reproducible ROC / AUC with Fast DeLong (Sun & Xu 2014) 95% CI",
+            "import math, numpy as np, pandas as pd",
+            "from scipy import stats",
+            f"_y = pd.to_numeric(df_filtered[{l_col!r}], errors='coerce').to_numpy(dtype=float)",
+            f"_scols = {s_cols!r}",
+            "_scores = [pd.to_numeric(df_filtered[c], errors='coerce').to_numpy(dtype=float) for c in _scols]",
+            "_m = np.isfinite(_y)",
+            "for _a in _scores: _m &= np.isfinite(_a)",
+            "_yv = _y[_m].astype(int); _ord = np.argsort(-_yv, kind='mergesort'); _n1 = int(np.sum(_yv == 1)); _n0 = int(np.sum(_yv == 0))",
+            "_P = np.vstack([a[_m][_ord] for a in _scores])",
+            "_tx = np.vstack([stats.rankdata(r[:_n1]) for r in _P]); _ty = np.vstack([stats.rankdata(r[_n1:]) for r in _P]); _tz = np.vstack([stats.rankdata(r) for r in _P])",
+            "_aucs = _tz[:, :_n1].sum(axis=1) / (_n1 * _n0) - (_n1 + 1.0) / (2.0 * _n0)",
+            "_v01 = (_tz[:, :_n1] - _tx) / _n0; _v10 = 1.0 - (_tz[:, _n1:] - _ty) / _n1",
+            "_cov = np.atleast_2d(np.cov(_v01, ddof=1)) / _n1 + np.atleast_2d(np.cov(_v10, ddof=1)) / _n0",
+            "_ses = np.sqrt(np.maximum(np.diag(_cov), 0.0))",
+            "bio_result = {'aucs': _aucs.tolist(), 'delong_se': _ses.tolist()}",
+        ]
+        return "\n".join(lines) + "\n"
+
+    if analysis_type == "kmeans":
+        f_cols = list(p.get("feature_cols") or [])
+        k = int(p.get("k", 3))
+        std = bool(p.get("standardize", True))
+        seed = int(p.get("seed", RANDOM_SEED))
+        lines = [
+            f"# Reproducible k-Means++ Clustering (k={k}, seed={seed})",
+            "import numpy as np, pandas as pd",
+            f"_X = df_filtered[{f_cols!r}].apply(pd.to_numeric, errors='coerce').dropna().to_numpy(dtype=float)",
+            ("if " + repr(std) + ": _sd = np.std(_X, axis=0); _X = (_X - np.mean(_X, axis=0)) / np.where(_sd > 1e-12, _sd, 1.0)"),
+            f"_rng = np.random.default_rng({seed!r}); _k = {k!r}; _n = len(_X); _best_iner = np.inf; _best_lbl = None",
+            "for _ in range(10):",
+            "    _c = np.empty((_k, _X.shape[1])); _c[0] = _X[int(_rng.integers(0, _n))]; _md = np.sum((_X - _c[0])**2, axis=1)",
+            "    for _j in range(1, _k): _tot = float(np.sum(_md)); _c[_j] = _X[int(_rng.choice(_n, p=_md/_tot) if _tot > 0 else _rng.integers(0, _n))]; _md = np.minimum(_md, np.sum((_X - _c[_j])**2, axis=1))",
+            "    for _it in range(300):",
+            "        _d = np.maximum(np.sum(_X*_X, axis=1, keepdims=True) + np.sum(_c*_c, axis=1)[None, :] - 2.0 * (_X @ _c.T), 0.0)",
+            "        _lbl = np.argmin(_d, axis=1)",
+            "        _nc = np.array([_X[_lbl == j].mean(axis=0) if np.any(_lbl == j) else _X[int(np.argmax(_d[np.arange(_n), _lbl]))] for j in range(_k)])",
+            "        if float(np.sum((_nc - _c)**2)) <= 1e-12: _c = _nc; break",
+            "        _c = _nc",
+            "    _ord = np.lexsort(_c.T[::-1]); _inv = np.empty(_k, dtype=int); _inv[_ord] = np.arange(_k); _c = _c[_ord]; _lbl = _inv[_lbl]",
+            "    _iner = float(np.sum((_X - _c[_lbl])**2))",
+            "    if _iner < _best_iner: _best_iner, _best_lbl = _iner, _lbl",
+            "bio_result = {'inertia': _best_iner, 'labels': _best_lbl.tolist()}",
+        ]
+        return "\n".join(lines) + "\n"
+
+    if analysis_type == "tsne":
+        f_cols = list(p.get("feature_cols") or [])
+        perp = float(p.get("perplexity", 30.0))
+        n_iter = int(p.get("n_iter", 500))
+        lr = float(p.get("learning_rate", 200.0))
+        std = bool(p.get("standardize", True))
+        seed = int(p.get("seed", RANDOM_SEED))
+        lines = [
+            f"# Reproducible Exact Vectorized t-SNE (perplexity={perp}, n_iter={n_iter}, seed={seed})",
+            "import math, numpy as np, pandas as pd",
+            f"_arrs = [pd.to_numeric(df_filtered[c], errors='coerce').to_numpy(dtype=np.float64, copy=True) for c in {f_cols!r}]",
+            "_mat = np.column_stack(_arrs); _X = _mat[np.all(np.isfinite(_mat), axis=1)].astype(np.float64, copy=True)",
+            (
+                "_mu = np.mean(_X, axis=0); _sd = np.std(_X, axis=0, ddof=0); _nz = _sd > 1e-12; _X = _X - _mu; _X[:, _nz] /= _sd[_nz]"
+                if std
+                else "pass"
+            ),
+            "_n = len(_X); _sx = np.sum(_X * _X, axis=1); _D = np.maximum(_sx[:, None] + _sx[None, :] - 2.0 * (_X @ _X.T), 0.0); np.fill_diagonal(_D, 0.0)",
+            f"_max_p = max(2.0, (_n - 1.0) / 3.0); _perp = float({perp!r}); _perp = max(2.0, round(_max_p - 0.1, 2)) if _perp >= _max_p else _perp",
+            "_th = math.log(_perp); _Pc = np.zeros((_n, _n), dtype=np.float64)",
+            "for _i in range(_n):",
+            "    _di = np.delete(_D[_i], _i); _b, _blo, _bhi = 1.0, -math.inf, math.inf",
+            "    for _ in range(60):",
+            "        _sc = -_di * _b; _sc -= np.max(_sc); _pi = np.exp(_sc); _pi /= float(np.sum(_pi)); _nzp = _pi > 1e-300; _h = -float(np.sum(_pi[_nzp] * np.log(_pi[_nzp])))",
+            "        if abs(_h - _th) < 1e-6: break",
+            "        if _h > _th: _blo = _b; _b = _b * 2.0 if math.isinf(_bhi) else 0.5 * (_b + _bhi)",
+            "        else: _bhi = _b; _b = _b * 0.5 if math.isinf(_blo) else 0.5 * (_b + _blo)",
+            "    _Pc[_i] = np.insert(_pi, _i, 0.0)",
+            "_P = (_Pc + _Pc.T) / (2.0 * _n); np.fill_diagonal(_P, 0.0); _P /= float(np.sum(_P)); _Ps = np.maximum(_P, 1e-12)",
+            f"_rng = np.random.default_rng({seed!r}); _u, _s, _ = np.linalg.svd(_X - np.mean(_X, axis=0), full_matrices=False); _Y = _u[:, :2] * _s[:2]; _sc0 = float(np.std(_Y[:, 0])); _Y = (_Y / _sc0 * 1e-4) + _rng.normal(0.0, 1e-6, size=(_n, 2))",
+            f"_iY = np.zeros((_n, 2), dtype=np.float64); _g = np.ones((_n, 2), dtype=np.float64); _ex = min(100, {n_iter!r} // 4)",
+            f"for _it in range(1, {n_iter!r} + 1):",
+            "    _sy = np.sum(_Y * _Y, axis=1); _num = 1.0 / (1.0 + np.maximum(_sy[:, None] + _sy[None, :] - 2.0 * (_Y @ _Y.T), 0.0)); np.fill_diagonal(_num, 0.0); _Q = _num / float(np.sum(_num))",
+            "    _PQ = ((_P * 4.0 if _it <= _ex else _P) - _Q) * _num; _dY = 4.0 * (np.sum(_PQ, axis=1, keepdims=True) * _Y - (_PQ @ _Y))",
+            f"    _g = np.maximum(np.where((_dY > 0.0) == (_iY > 0.0), _g * 0.8, _g + 0.2), 0.01); _iY = (0.5 if _it <= _ex else 0.8) * _iY - {lr!r} * (_g * _dY); _Y = _Y + _iY; _Y = _Y - np.mean(_Y, axis=0)",
+            "bio_result = {'tsne_1': _Y[:, 0].tolist(), 'tsne_2': _Y[:, 1].tolist(), 'kl_final': float(np.sum(_P * np.log(_Ps / np.maximum(_Q, 1e-12))))}",
+        ]
+        return "\n".join(lines) + "\n"
+
+    if analysis_type == "gsea_ora":
+        gene_list = list(p.get("gene_list") or [])
+        gmt_text = str(p.get("gmt_text", ""))
+        bg = p.get("background_genes")
+        min_s = int(p.get("min_set_size", 5))
+        max_s = int(p.get("max_set_size", 500))
+        lines = [
+            "# Reproducible Hypergeometric / Fisher ORA from .gmt",
+            "from scipy import stats",
+            f"_query = set(g.upper() for g in {gene_list!r})",
+            f"_gmt_lines = {gmt_text!r}.splitlines()",
+            "_sets = {parts[0].strip(): list(dict.fromkeys(x.strip().upper() for x in parts[2:] if x.strip())) for line in _gmt_lines if len(parts := line.split('\\t')) >= 3}",
+            (
+                f"_bg = set(g.upper() for g in {list(bg)!r}) | _query"
+                if bg
+                else "_bg = set(_query).union(*_sets.values())"
+            ),
+            "_M, _N = len(_bg), len(_query & _bg); _out = []",
+            f"for _nm, _gs in _sets.items():",
+            f"    _gbg = [g for g in _gs if g in _bg]; _ns = len(_gbg)",
+            f"    if {min_s!r} <= _ns <= {max_s!r}:",
+            "        _k = len(set(_gbg) & _query); _p = float(stats.hypergeom.sf(_k - 1, _M, _ns, _N)) if _k > 0 else 1.0",
+            "        _out.append({'pathway': _nm, 'overlap_count': _k, 'p_value': _p})",
+            "bio_result = {'results': sorted(_out, key=lambda r: r['p_value'])}",
+        ]
+        return "\n".join(lines) + "\n"
+
+    if analysis_type == "gsea_preranked":
+        g_col = str(p.get("gene_col", ""))
+        s_col = str(p.get("score_col", ""))
+        gmt_text = str(p.get("gmt_text", ""))
+        wp = float(p.get("weight_p", 1.0))
+        lines = [
+            "# Reproducible Preranked GSEA Running Enrichment Score (Subramanian 2005)",
+            "import numpy as np, pandas as pd",
+            f"_rdf = pd.DataFrame({{'g': df_filtered[{g_col!r}].astype(str).str.strip().str.upper(), 's': pd.to_numeric(df_filtered[{s_col!r}], errors='coerce')}}).dropna()",
+            "_rdf = _rdf.sort_values(['s', 'g'], ascending=[False, True], kind='mergesort').reset_index(drop=True)",
+            "_g2r = {g: i for i, g in enumerate(_rdf['g'].tolist())}; _N = len(_rdf)",
+            f"_w = np.power(np.abs(_rdf['s'].to_numpy(dtype=float)), {wp!r})",
+            f"_sets = {{parts[0].strip(): list(dict.fromkeys(x.strip().upper() for x in parts[2:] if x.strip())) for line in {gmt_text!r}.splitlines() if len(parts := line.split('\\t')) >= 3}}",
+            "_out = []",
+            "for _nm, _gs in _sets.items():",
+            "    _hits = np.array(sorted(_g2r[g] for g in _gs if g in _g2r), dtype=int)",
+            "    if len(_hits) == 0 or len(_hits) >= _N: continue",
+            "    _hm = np.zeros(_N, dtype=bool); _hm[_hits] = True; _nr = float(_w[_hits].sum())",
+            "    _ph = np.zeros(_N); _ph[_hits] = (_w[_hits] / _nr) if _nr > 0 else (1.0 / len(_hits))",
+            "    _rs = np.cumsum(_ph - np.where(_hm, 0.0, 1.0 / (_N - len(_hits))))",
+            "    _es = float(_rs[np.argmax(_rs)]) if abs(float(_rs.max())) >= abs(float(_rs.min())) else float(_rs[np.argmin(_rs)])",
+            "    _out.append({'pathway': _nm, 'es': _es})",
+            "bio_result = {'results': _out}",
+        ]
+        return "\n".join(lines) + "\n"
+
+    if analysis_type == "drug_synergy":
+        a_col = str(p.get("conc_a_col", ""))
+        b_col = str(p.get("conc_b_col", ""))
+        r_col = str(p.get("response_col", ""))
+        lines = [
+            "# Reproducible Drug Synergy Matrix (HSA & Bliss)",
+            "import numpy as np, pandas as pd",
+            f"_g = df_filtered[[{a_col!r}, {b_col!r}, {r_col!r}]].apply(pd.to_numeric, errors='coerce').dropna()",
+            f"_piv = _g.groupby([{a_col!r}, {b_col!r}], as_index=False)[{r_col!r}].mean().pivot(index={a_col!r}, columns={b_col!r}, values={r_col!r}) / 100.0",
+            "_E = _piv.to_numpy(dtype=float); _ea, _eb = _E[:, 0:1], _E[0:1, :]",
+            "_hsa = (_E[1:, 1:] - np.maximum(_ea[1:, :], _eb[:, 1:])) * 100.0",
+            "_bliss = (_E[1:, 1:] - (_ea[1:, :] + _eb[:, 1:] - _ea[1:, :] * _eb[:, 1:])) * 100.0",
+            "bio_result = {'hsa_mean': float(np.nanmean(_hsa)), 'bliss_mean': float(np.nanmean(_bliss))}",
+        ]
+        return "\n".join(lines) + "\n"
+
+    if analysis_type == "nested_test":
+        v_col = str(p.get("value_col", ""))
+        g_col = str(p.get("group_col", ""))
+        r_col = str(p.get("replicate_col", ""))
+        lines = [
+            "# Reproducible Nested Hierarchical ANOVA / SuperPlot Test",
+            "import numpy as np, pandas as pd",
+            "from scipy import stats",
+            f"_sub = df_filtered[[{v_col!r}, {g_col!r}, {r_col!r}]].dropna().copy()",
+            f"_sub['_y'] = pd.to_numeric(_sub[{v_col!r}], errors='coerce'); _sub = _sub.dropna()",
+            f"_sub['_g'] = _sub[{g_col!r}].astype(str); _sub['_br'] = _sub['_g'] + '::' + _sub[{r_col!r}].astype(str)",
+            "_gm = float(_sub['_y'].mean()); _grps = list(dict.fromkeys(_sub['_g']))",
+            "_ssg = sum(len(s) * (float(s['_y'].mean()) - _gm)**2 for _, s in _sub.groupby('_g'))",
+            "_ssr = sum(len(rs) * (float(rs['_y'].mean()) - float(s['_y'].mean()))**2 for _, s in _sub.groupby('_g') for _, rs in s.groupby('_br'))",
+            "_dfg = len(_grps) - 1; _dfr = _sub['_br'].nunique() - len(_grps); _f = (_ssg / _dfg) / (_ssr / _dfr)",
+            "bio_result = {'f_stat': float(_f), 'p_value': float(stats.f.sf(_f, _dfg, _dfr))}",
+        ]
+        return "\n".join(lines) + "\n"
+
+    if analysis_type == "two_way_anova":
+        v_col = str(p.get("value_col", ""))
+        fa = str(p.get("factor_a_col", ""))
+        fb = str(p.get("factor_b_col", ""))
+        typ = int(p.get("anova_type", 2))
+        formula = "_Y ~ C(_FA, Sum) * C(_FB, Sum)" if typ == 3 else "_Y ~ C(_FA) * C(_FB)"
+        lines = [
+            f"# Reproducible Two-Way ANOVA (Type {typ})",
+            "import pandas as pd",
+            "from statsmodels.formula.api import ols",
+            "from statsmodels.stats.anova import anova_lm",
+            f"_tmp = pd.DataFrame({{'_Y': pd.to_numeric(df_filtered[{v_col!r}], errors='coerce'), '_FA': df_filtered[{fa!r}].astype(str), '_FB': df_filtered[{fb!r}].astype(str)}}).dropna()",
+            f"_tbl = anova_lm(ols({formula!r}, data=_tmp).fit(), typ={typ!r})",
+            "bio_result = {'anova_f': {str(k): float(v) for k, v in _tbl['F'].dropna().items() if str(k) != 'Intercept'}}",
+        ]
+        return "\n".join(lines) + "\n"
+
+    if analysis_type == "rm_mixed_anova":
+        v_col = str(p.get("value_col", ""))
+        s_col = str(p.get("subject_col", ""))
+        w_col = str(p.get("within_col", ""))
+        lines = [
+            "# Reproducible Repeated-Measures ANOVA with Geisser-Greenhouse Epsilon",
+            "import numpy as np, pandas as pd",
+            "from scipy import stats",
+            f"_sub = pd.DataFrame({{'y': pd.to_numeric(df_filtered[{v_col!r}], errors='coerce'), 's': df_filtered[{s_col!r}].astype(str), 'c': df_filtered[{w_col!r}].astype(str)}}).dropna()",
+            "_Y = _sub.pivot_table(index='s', columns='c', values='y', aggfunc='mean').dropna().to_numpy(dtype=float)",
+            "_n, _k = _Y.shape; _S = np.cov(_Y, rowvar=False, ddof=1); _D = _S - _S.mean(1, keepdims=True) - _S.mean(0, keepdims=True) + _S.mean()",
+            "_eps = float(np.clip((np.trace(_D)**2) / ((_k - 1) * np.sum(_D * _D)), 1.0 / (_k - 1), 1.0)) if _k > 2 else 1.0",
+            "bio_result = {'geisser_greenhouse_epsilon': _eps}",
+        ]
+        return "\n".join(lines) + "\n"
+
+    if analysis_type == "bland_altman":
+        ma = str(p.get("method_a_col", ""))
+        mb = str(p.get("method_b_col", ""))
+        lines = [
+            "# Reproducible Bland-Altman Method Agreement",
+            "import numpy as np, pandas as pd",
+            f"_a = pd.to_numeric(df_filtered[{ma!r}], errors='coerce').to_numpy(dtype=float)",
+            f"_b = pd.to_numeric(df_filtered[{mb!r}], errors='coerce').to_numpy(dtype=float)",
+            "_m = np.isfinite(_a) & np.isfinite(_b); _d = _a[_m] - _b[_m]",
+            "_bias = float(np.mean(_d)); _sd = float(np.std(_d, ddof=1))",
+            "bio_result = {'bias': _bias, 'sd_diff': _sd, 'loa_low': _bias - 1.96 * _sd, 'loa_high': _bias + 1.96 * _sd}",
+        ]
+        return "\n".join(lines) + "\n"
+
+    if analysis_type == "deming_regression":
+        xc = str(p.get("x_col", ""))
+        yc = str(p.get("y_col", ""))
+        lam = float(p.get("error_ratio", 1.0))
+        lines = [
+            "# Reproducible Analytical Deming Regression",
+            "import math, numpy as np, pandas as pd",
+            f"_x = pd.to_numeric(df_filtered[{xc!r}], errors='coerce').to_numpy(dtype=float)",
+            f"_y = pd.to_numeric(df_filtered[{yc!r}], errors='coerce').to_numpy(dtype=float)",
+            f"_m = np.isfinite(_x) & np.isfinite(_y); _x, _y = _x[_m], _y[_m]; _lam = {lam!r}",
+            "_dx, _dy = _x - _x.mean(), _y - _y.mean(); _sxx, _syy, _sxy = float((_dx*_dx).sum()), float((_dy*_dy).sum()), float((_dx*_dy).sum())",
+            "_slope = ((_syy - _lam * _sxx) + math.sqrt((_syy - _lam * _sxx)**2 + 4.0 * _lam * _sxy**2)) / (2.0 * _sxy)",
+            "bio_result = {'slope': float(_slope), 'intercept': float(_y.mean() - _slope * _x.mean())}",
+        ]
+        return "\n".join(lines) + "\n"
+
+    if analysis_type == "outlier_detection":
+        vc = str(p.get("value_col", ""))
+        meth = str(p.get("method", "rout"))
+        q_fdr = float(p.get("q_fdr", 0.01))
+        alpha = float(p.get("alpha", 0.05))
+        lines = [
+            f"# Reproducible Outlier Detection ({meth.upper()})",
+            "import math, numpy as np, pandas as pd",
+            "from scipy import optimize, stats",
+            f"_y = pd.to_numeric(df_filtered[{vc!r}], errors='coerce').dropna().to_numpy(dtype=float); _n = len(_y)",
+        ]
+        if meth == "rout":
+            lines.extend(
+                [
+                    "_med = float(np.median(_y)); _mad = max(float(np.median(np.abs(_y - _med))) * 1.4826, 1e-6)",
+                    "_res = optimize.least_squares(lambda th: th[0] - _y, [_med], loss='cauchy', f_scale=_mad)",
+                    "_r = np.abs(_y - float(_res.x[0])); _rsdr = float(np.percentile(_r, 68.2689492)) * (_n / max(_n - 1, 1))",
+                    "_pv = 2.0 * stats.t.sf(_r / _rsdr, max(_n - 1, 1)); _ord = np.argsort(_pv)",
+                    f"_last = max([i for i in range(max(1, math.ceil(0.3*_n))) if _pv[_ord[i]] <= {q_fdr!r} * (i + 1) / _n], default=-1)",
+                    "bio_result = {'n_outliers': _last + 1}",
+                ]
+            )
+        else:
+            lines.extend(
+                [
+                    "_g = float(np.max(np.abs(_y - _y.mean())) / np.std(_y, ddof=1))",
+                    f"_tc = float(stats.t.ppf(1.0 - {alpha!r} / (2.0 * _n), _n - 2))",
+                    "_gcrit = ((_n - 1.0) / math.sqrt(_n)) * math.sqrt(_tc**2 / (_n - 2.0 + _tc**2))",
+                    "bio_result = {'g_stat': _g, 'g_crit': _gcrit, 'n_outliers': int(_g > _gcrit)}",
+                ]
+            )
+        return "\n".join(lines) + "\n"
+
+    if analysis_type == "power_analysis":
+        tt = str(p.get("test_type", "two_sample_t"))
+        eff = p.get("effect_size", 0.5)
+        alpha = float(p.get("alpha", 0.05))
+        pwr = float(p.get("power", 0.80))
+        lines = [
+            f"# Reproducible A-Priori Power Analysis ({tt})",
+            "import math",
+            "from statsmodels.stats.power import TTestIndPower, TTestPower, FTestAnovaPower, NormalIndPower",
+            f"_n = TTestIndPower().solve_power(effect_size={eff!r}, alpha={alpha!r}, power={pwr!r})"
+            if tt == "two_sample_t"
+            else (
+                f"_n = TTestPower().solve_power(effect_size={eff!r}, alpha={alpha!r}, power={pwr!r})"
+                if tt == "paired_t"
+                else f"_n = FTestAnovaPower().solve_power(effect_size={eff!r}, alpha={alpha!r}, power={pwr!r}, k_groups={int(p.get('k_groups', 3))!r}) / {int(p.get('k_groups', 3))!r}"
+            ),
+            "bio_result = {'n_per_group': int(math.ceil(_n))}",
+        ]
+        return "\n".join(lines) + "\n"
+
+    if analysis_type == "upset":
+        scols = list(p.get("set_cols") or [])
+        lines = [
+            "# Reproducible UpSet Bitmask Intersection Counts",
+            "import numpy as np",
+            f"_cols = {scols!r}",
+            "_B = np.column_stack([df_filtered[c].fillna(False).astype(bool).to_numpy() for c in _cols])",
+            "_masks = _B.astype(int) @ (1 << np.arange(len(_cols))); _nz = _masks[_masks > 0]",
+            "bio_result = {'union_size': int(len(_nz))}",
+        ]
+        return "\n".join(lines) + "\n"
+
+    if analysis_type == "cytometry_gate":
+        xc = str(p.get("x_col", ""))
+        yc = str(p.get("y_col", ""))
+        cof = float(p.get("cofactor", 5.0))
+        lines = [
+            "# Reproducible Cytometry Arcsinh Transform & Gating",
+            "import numpy as np, pandas as pd",
+            f"_x = np.arcsinh(pd.to_numeric(df_filtered[{xc!r}], errors='coerce').to_numpy(dtype=float) / {cof!r})",
+            f"_y = np.arcsinh(pd.to_numeric(df_filtered[{yc!r}], errors='coerce').to_numpy(dtype=float) / {cof!r})",
+            "bio_result = {'x_median': float(np.nanmedian(_x)), 'y_median': float(np.nanmedian(_y))}",
+        ]
+        return "\n".join(lines) + "\n"
+
+    if analysis_type == "marker_selection":
+        gc = str(p.get("group_col", ""))
+        ga = str(p.get("group_a", ""))
+        gb = str(p.get("group_b", ""))
+        fcols = list(p.get("feature_cols") or [])
+        lines = [
+            "# Reproducible Morpheus Signal-to-Noise Ratio (SNR) Marker Selection",
+            "import numpy as np, pandas as pd",
+            f"_g = df_filtered[{gc!r}].astype(str).str.strip(); _ma = (_g == {ga!r}).to_numpy(); _mb = (_g == {gb!r}).to_numpy()",
+            f"_out = {{}}",
+            f"for _c in {fcols!r}:",
+            "    _v = pd.to_numeric(df_filtered[_c], errors='coerce').to_numpy(dtype=float)",
+            "    _va, _vb = _v[_ma & np.isfinite(_v)], _v[_mb & np.isfinite(_v)]",
+            "    _out[_c] = float((_va.mean() - _vb.mean()) / (_va.std(ddof=1) + _vb.std(ddof=1)))",
+            "bio_result = {'snr': _out}",
+        ]
+        return "\n".join(lines) + "\n"
+
+    raise BioAssayError(f"No Python codegen emitter registered for analysis type {analysis_type!r}.")
