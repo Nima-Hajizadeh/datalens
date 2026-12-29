@@ -36,3 +36,21 @@ Running capture of engineering, UX, performance, and scientific-workflow ideas n
 
 8. **Code Modal & Keyboard Productivity**:
    - Fix `openCodeModal` initial scroll position (`scrollTop = 0`), add syntax highlighting (lightweight zero-dependency token highlighter), and add keyboard shortcuts / command palette (`Cmd/Ctrl+K`) for fast analyst workflows.
+
+---
+
+## DataLens v4 Candidate Ideas (Deferred from v3 Wave 0 Research)
+
+Researched during DataLens v3 Wave 0 (`#74`, `#75`) and deferred beyond the frozen `BACKLOG_V3.md` scope to keep v3 focused and shippable without scope creep:
+
+1. **`S-R07` Bioassay Parallelism & Relative Potency (USP `<1032>`)** *(Sources: JMP Bioassay & Parallelism; USP `<1032>` / `bioassaysciences.com`)*:
+   - Biopharma potency assays must demonstrate that a Test 4PL curve is parallel to a Reference Standard before reporting Relative Potency ($\text{RP} = \text{EC}_{50,\text{ref}} / \text{EC}_{50,\text{test}}$).
+   - Candidate design: Fit constrained shared-(Top, Bottom, Hill) vs unconstrained 4PL, report extra-sum-of-squares parallelism $F$-test + TOST equivalence check on Hill-slope ratio (`[0.80, 1.25]`), Relative Potency with delta-method 95% CI, and Pass/Fail USP `<1032>` summary.
+2. **`S-R08` Receptor-Ligand Binding Kinetics ($B_{\max}$, $K_d$ & Cheng–Prusoff $K_i$)** *(Sources: GraphPad Prism Binding/Pharmacology Guides; Cheng & Prusoff 1973)*:
+   - Pharmacology saturation binding ($Y = B_{\max}X/(K_d + X) + \text{NS}\cdot X$, one-site vs two-site with AICc/F-test comparison), Scatchard diagnostic plot (with fit-caveat banner), and competitive inhibition $K_i = \text{IC}_{50}/(1 + [L]/K_d)$ with propagated 95% CI.
+3. **`S-R09` Non-Compartmental Pharmacokinetics (NCA: $C_{\max}$, $T_{\max}$, $\text{AUC}$, $t_{1/2}$)** *(Sources: Certara WinNonlin / FDA NCA standards / R `PKNCA`)*:
+   - Preclinical *in vivo* plasma concentration-time summaries per subject/dose group: $C_{\max}$, $T_{\max}$, $\text{AUC}_{0\text{-}t}$ (linear or linear-up/log-down trapezoidal), terminal slope $\lambda_z$ (max adj-$R^2$ over last $\ge 3$ positive points), $t_{1/2} = \ln 2/\lambda_z$, $\text{AUC}_{0\text{-}\infty}$, $\%\text{AUC}_{\text{extrap}}$ (`> 20%` flag), $\text{MRT}$, $\text{CL}/F$, $V_z/F$, and semi-log/linear plots.
+4. **`R-WF-05` Fuzzy / Normalized Key Join Assistant & Post-Join Orphan Auditor** *(Sources: OpenRefine, `r/labrats`, Biostars, Pandas fuzzy-join guides)*:
+   - Extend Join Preview with key normalization toggles (`strip`, `lowercase`, `strip_punct`), bounded Levenshtein `<= 2` match review table, unmatched left/right orphan key export, and many-to-many row-multiplication warning with full `pd.merge` + mapping codegen parity.
+5. **`R-WF-06` Interactive Column Switcher & Rapid-Flip Navigator (JMP Pattern)** *(Sources: JMP Column Switcher, `purdue.edu`, `r/bioinformatics`)*:
+   - Dockable Column Switcher in Visualize & Split View bound to `Y`/`X`/`Color`, searchable and sortable by name/variance/missing %/batch *p*, with keyboard `[`/`]` stepping, Play/Pause prefetching, and 1-click "Queue for Batch Export" feeding `M2`/`M6`.
