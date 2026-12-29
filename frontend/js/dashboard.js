@@ -280,9 +280,17 @@ export function autoBuildStarterDashboard() {
     return;
   }
   const before = snapshotDashboardSpec();
-  const numCols = (state.columns || []).filter((c) => c.type === "numeric").map((c) => c.name);
-  const catCols = (state.columns || []).filter((c) => c.type !== "numeric").map((c) => c.name);
-  const allCols = (state.columns || []).map((c) => c.name);
+  const allMeta = Array.isArray(state.columns) ? state.columns : [];
+  const numCols = allMeta.filter((c) => c.type === "numeric").map((c) => c.name);
+  const nonNumMeta = allMeta.filter((c) => c.type !== "numeric");
+  const bestCatMeta =
+    nonNumMeta.find((c) => c.type === "categorical" && c.unique_count >= 2 && c.unique_count <= 20) ||
+    nonNumMeta.find((c) => c.unique_count >= 2 && c.unique_count <= 20) ||
+    nonNumMeta.find((c) => c.type === "categorical") ||
+    nonNumMeta[0] ||
+    null;
+  const primaryCatCol = bestCatMeta ? bestCatMeta.name : null;
+  const allCols = allMeta.map((c) => c.name);
 
   const widgets = [
     {
@@ -341,7 +349,7 @@ export function autoBuildStarterDashboard() {
         params: {
           x: numCols[0],
           y: numCols[1],
-          color: catCols[0] || undefined,
+          color: primaryCatCol || undefined,
         },
         pub_mode: false,
       },
@@ -363,17 +371,17 @@ export function autoBuildStarterDashboard() {
   }
 
   // Secondary chart or Stat summary
-  if (numCols.length >= 1 && catCols.length >= 1) {
+  if (numCols.length >= 1 && primaryCatCol) {
     widgets.push({
       id: nextWidgetId("chart"),
       type: "chart",
-      title: `${numCols[0]} by ${catCols[0]}`,
+      title: `${numCols[0]} by ${primaryCatCol}`,
       dataset_id: state.datasetId,
       col_span: 6,
       height_px: 340,
       config: {
         chart_type: "box",
-        params: { y: numCols[0], x: catCols[0] },
+        params: { y: numCols[0], x: primaryCatCol },
         pub_mode: false,
       },
     });
@@ -519,8 +527,8 @@ export async function refreshDashboardData() {
           body: JSON.stringify({
             dataset_id: dsId,
             filter_state: dsId === state.datasetId ? filterState : { filters: [], logic: "AND" },
-            page: 1,
-            page_size: limit,
+            offset: 0,
+            limit,
           }),
         },
         null,
