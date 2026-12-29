@@ -6,7 +6,12 @@
  * Security invariant: Pure DOM & createElementNS SVG construction only.
  */
 
-import { ApiError, fetchJson, isRequestActive } from "./api.js";
+import {
+  ApiError,
+  consumeCachedJsonResponseSync,
+  fetchJson,
+  isRequestActive,
+} from "./api.js";
 import {
   byId,
   clearChildren,
@@ -58,6 +63,7 @@ const pendingChunks = new Set();
 let virtualFilterSignature = "";
 let virtualRafId = null;
 let lastRenderWindowKey = "";
+let lastHeaderSignature = "";
 let checklistSearchQuery = "";
 let colContextMenuTarget = null;
 
@@ -1320,12 +1326,50 @@ function buildHeaderCellElement(entry, isMultiSort, isHVirtual) {
   return th;
 }
 
+function buildHeaderSignature(slice) {
+  const parts = [
+    state.datasetId || "",
+    slice.isHVirtual ? "1" : "0",
+    String(slice.leftSpacerW || 0),
+    String(slice.rightSpacerW || 0),
+    String(slice.totalTableW || 0),
+    state.selectedColumn || "",
+    state.showSparklines ? "1" : "0",
+    state.sortBy || "",
+    state.sortDir || "",
+    JSON.stringify(state.sort || []),
+  ];
+  if (slice.isHVirtual) {
+    parts.push("P");
+    for (const e of slice.pinnedEntries) {
+      parts.push(`${e.colName}:${e.colType}:${state.columnWidths.get(e.colName) || ""}`);
+    }
+  }
+  parts.push("W");
+  for (const e of slice.windowEntries) {
+    parts.push(
+      `${e.colName}:${e.colType}:${e.pinned ? "1" : "0"}:${state.columnWidths.get(e.colName) || ""}`
+    );
+  }
+  return parts.join("|");
+}
+
 function renderTableHeader(slice) {
   const tableHead = byId("table-head");
   const dataTable = byId("data-table");
   if (!tableHead) {
     return;
   }
+
+  const headerSig = buildHeaderSignature(slice);
+  if (headerSig === lastHeaderSignature && tableHead.children.length > 0) {
+    if (state.showSparklines) {
+      patchHeaderSparklines();
+    }
+    return;
+  }
+  lastHeaderSignature = headerSig;
+
   clearChildren(tableHead);
 
   if (dataTable) {
@@ -1560,6 +1604,7 @@ export function renderTable(force = true) {
   const visibleEntries = getOrderedVisibleEntries();
   if (visibleEntries.length === 0) {
     lastRenderWindowKey = "";
+    lastHeaderSignature = "";
     clearChildren(tableHead);
     clearChildren(tableBody);
     const td = el("td", {
@@ -1604,8 +1649,6 @@ export function renderTable(force = true) {
     return;
   }
 
-  clearChildren(tableBody);
-
   const colSpan = Math.max(1, getSliceDomColSpan(slice));
   if (state.lastRows.length === 0) {
     const td = el("td", {
@@ -1616,7 +1659,7 @@ export function renderTable(force = true) {
           ? "Dataset contains 0 rows."
           : "No rows match the active filters.",
     });
-    tableBody.appendChild(el("tr", {}, [td]));
+    tableBody.replaceChildren(el("tr", {}, [td]));
     return;
   }
 
@@ -1651,7 +1694,7 @@ export function renderTable(force = true) {
       ])
     );
   }
-  tableBody.appendChild(fragment);
+  tableBody.replaceChildren(fragment);
   applyPinnedOffsets();
 }
 
@@ -1733,55 +1776,70 @@ export async function fetchTablePage() {
   }
 
   clearCellSelection();
-  setTableLoading(true);
 
   if (state.virtualMode) {
+    setTableLoading(true);
     resetVirtualCache();
     await fetchVirtualChunk(0);
     return;
   }
 
-  try {
-    const result = await fetchJson(
-      "/api/query",
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          dataset_id: state.datasetId,
-          filter_state: buildValidFilterState(),
-          page: state.page,
-          page_size: state.pageSize,
-        }),
-      },
-      "query"
-    );
+  const queryOptions = {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      dataset_id: state.datasetId,
+      filter_state: buildValidFilterState(),
+      page: state.page,
+      page_size: state.pageSize,
+    }),
+  };
 
-    if (result.aborted || !result.data) {
-      return;
-    }
-
-    const data = result.data;
+  const applyQueryPageData = (data) => {
     clearError();
-
-    state.lastQueryColumns = Array.isArray(data.columns) ? data.columns : [];
+    state.lastQueryColumns = Array.isArray(data.columns) ? data.columns.slice() : [];
     state.filteredRows = data.filtered_rows;
     state.totalRows = data.total_rows;
     state.page = data.page;
     state.pageSize = data.page_size;
     state.totalPages = data.total_pages;
-    state.lastRows = Array.isArray(data.rows) ? data.rows : [];
+    state.lastRows = Array.isArray(data.rows) ? data.rows.slice() : [];
 
     if (data.total_pages > 0 && state.page > data.total_pages) {
       state.page = data.total_pages;
-      await fetchTablePage();
-      return;
+      return false;
     }
 
     updateRowBadge();
     updatePaginationControls();
     renderSortPillBar();
     renderTable();
+    return true;
+  };
+
+  // Synchronous client LRU cache hit: render immediately inside the same UI frame (<= 50 ms target)
+  const syncHit = consumeCachedJsonResponseSync("/api/query", queryOptions, "query");
+  if (syncHit.hit && syncHit.data) {
+    setTableLoading(false);
+    if (!applyQueryPageData(syncHit.data)) {
+      await fetchTablePage();
+    }
+    return;
+  }
+
+  setTableLoading(true);
+
+  try {
+    const result = await fetchJson("/api/query", queryOptions, "query");
+
+    if (result.aborted || !result.data) {
+      return;
+    }
+
+    if (!applyQueryPageData(result.data)) {
+      await fetchTablePage();
+      return;
+    }
   } catch (err) {
     if (!(err instanceof ApiError && err.handled)) {
       showError(err && err.message ? err.message : "Failed to query table rows.");
@@ -2333,6 +2391,7 @@ export function bindTableEvents() {
 
   // Sync on dataset load
   on("dataset-loaded", () => {
+    lastHeaderSignature = "";
     resetVirtualCache();
     clearCellSelection();
     checklistSearchQuery = "";
