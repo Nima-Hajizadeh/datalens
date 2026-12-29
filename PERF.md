@@ -109,3 +109,21 @@ To achieve **Target 1 (`<= 2,000 ms` online cached reload to sample table)** wit
 - Static security & caching hygiene audit across all Phase 3 frontend modules (`0` HTML sinks, `0` `eval`/`Function`, `0` external URLs, `0` `TODO`/`FIXME`, `0` `cache: "no-store"` in `pyodide_worker.js`).
 - Real Chrome client LRU cache hit (`0` network `/api/query` requests on view return) + transform invalidation test.
 - Real Chrome built `_site/` Online Hybrid Router test (`0` Pyodide requests on sample/search/inspector + lazy Pyodide handoff on Quality/ANOVA/Volcano/Transform delegation + `BUG-V3-11` interactive HTML dashboard export).
+
+---
+
+## Phase 4 Pass 2 — Independent QA-Certified Final Release Benchmark (`657164f`)
+
+- **Verified Final Code Commit:** `657164f` (post-`BUG-V3-13`..`15` merges `f86a9b7` + `176f08a`)
+- **Independent QA Audit:** `@qa-v3` (`#153`) running `scripts/benchmark.py --runs 3` in real headless Chrome against freshly rebuilt `_site_v3` (`61.84 MB`) and local FastAPI on `127.0.0.1`
+- **Result:** **`7 / 7 PASS`** (`all_passed: true`), `0` external requests, `0` console/page/HTTP errors, `546 / 546` full test suite passing
+
+| # | Target | Phase 0 Baseline (`c9eadc0`) | QA-Certified Final (`657164f`) | v3 Goal | Improvement | Status |
+|---:|---|---:|---:|---:|---:|:---:|
+| **1** | **Online, cached reload → sample table** | `7,481.3 ms` (~22s live) | **`161.4 ms`** (cold `374.8 ms`) | `<= 2,000 ms` | **46.4× faster** | **PASS** |
+| **2** | **Local, upload 200k rows → table** | `160.1 ms` | **`170.6 ms`** | `<= 800 ms` | **4.7× under target** | **PASS** |
+| **3** | **Filter, sort, search @ 200k (post-debounce)** | `925.9 ms` (`search_num`) | **`147.2 ms`** (`filter: 38.0`, `sort: 72.8`, `search_text: 58.3`, `search_num: 147.2`) | `<= 200 ms` | **6.3× faster** | **PASS** |
+| **4** | **Return to already-computed view** | `64.2 ms` (page `79.0 ms`) | **`39.5 ms`** (page `40.1 ms`) | `<= 50 ms` | **1.6× faster** | **PASS** |
+| **5** | **DOM elements w/ 500 columns** | `51,310` | **`1,432`** (`load: 1,256`, `mid: 1,432`, `end: 1,258`; `table: 685`) | `<= 3,000` | **35.8× fewer nodes** | **PASS** |
+| **6** | **Longest freeze, 500 cols, 4× CPU** | `1,250.0 ms` | **`33.4 ms`** (median `16.8 ms`; `[33.4, 16.8, 16.8]`) | `<= 100 ms` | **37.4× shorter** | **PASS** |
+| **7** | **Requests / filter change (panels closed)** | `4` | **`1`** (`POST /api/query`) | `1` | **4× fewer requests** | **PASS** |
