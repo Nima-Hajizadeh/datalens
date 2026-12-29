@@ -639,33 +639,45 @@ def run_bland_altman(
     if n < 3:
         raise BioAssayError(f"Bland-Altman analysis requires at least 3 paired measurements; found {n}.")
 
-    means = 0.5 * (a + b)
-    if difference_mode == "percent":
-        if np.any(np.abs(means) < 1e-12):
-            raise BioAssayError("Cannot compute % difference when pair mean equals 0; use 'absolute' mode.")
-        diffs = 100.0 * (a - b) / means
-    else:
-        diffs = a - b
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"), warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        means = 0.5 * (a + b)
+        if difference_mode == "percent":
+            if np.any(np.abs(means) < 1e-12):
+                raise BioAssayError("Cannot compute % difference when pair mean equals 0; use 'absolute' mode.")
+            diffs = 100.0 * (a - b) / means
+        else:
+            diffs = a - b
 
-    bias = float(np.mean(diffs))
-    sd = float(np.std(diffs, ddof=1))
-    z_loa = 1.96
-    loa_low = bias - z_loa * sd
-    loa_high = bias + z_loa * sd
+        if not (np.all(np.isfinite(means)) and np.all(np.isfinite(diffs))):
+            raise BioAssayError(
+                "Bland-Altman differences or pair means overflowed float64 due to extreme magnitudes; rescale inputs first."
+            )
 
-    # Exact Bland & Altman (1986) 95% CIs on bias and LoA
-    t_crit = float(scipy_stats.t.ppf(1.0 - alpha / 2.0, n - 1))
-    se_bias = sd / math.sqrt(n)
-    se_loa = sd * math.sqrt(3.0 / n)
+        bias = float(np.mean(diffs))
+        sd = float(np.std(diffs, ddof=1))
+        z_loa = 1.96
+        loa_low = bias - z_loa * sd
+        loa_high = bias + z_loa * sd
 
-    # Proportional bias regression (diff ~ mean)
-    if float(np.ptp(means)) > 0.0:
-        lr = scipy_stats.linregress(means, diffs)
-        prop_slope = safe_float(lr.slope)
-        prop_intercept = safe_float(lr.intercept)
-        prop_p = safe_float(lr.pvalue)
-    else:
-        prop_slope, prop_intercept, prop_p = 0.0, safe_float(bias), 1.0
+        # Exact Bland & Altman (1986) 95% CIs on bias and LoA
+        t_crit = float(scipy_stats.t.ppf(1.0 - alpha / 2.0, n - 1))
+        se_bias = sd / math.sqrt(n)
+        se_loa = sd * math.sqrt(3.0 / n)
+
+        if not (math.isfinite(bias) and math.isfinite(sd)):
+            raise BioAssayError(
+                "Bland-Altman summary statistics overflowed float64 due to extreme magnitudes; rescale inputs first."
+            )
+
+        # Proportional bias regression (diff ~ mean)
+        if float(np.min(means)) < float(np.max(means)):
+            lr = scipy_stats.linregress(means, diffs)
+            prop_slope = safe_float(lr.slope)
+            prop_intercept = safe_float(lr.intercept)
+            prop_p = safe_float(lr.pvalue)
+        else:
+            prop_slope, prop_intercept, prop_p = 0.0, safe_float(bias), 1.0
 
     row_indices = [int(idx) if isinstance(idx, (int, np.integer)) else i for i, idx in enumerate(df.index[valid])]
 
@@ -745,24 +757,30 @@ def run_deming_regression(
     n = len(x)
     if n < 4:
         raise BioAssayError(f"Deming regression requires at least 4 paired measurements; found {n}.")
-    if float(np.ptp(x)) <= 0.0 or float(np.ptp(y)) <= 0.0:
+    if float(np.min(x)) == float(np.max(x)) or float(np.min(y)) == float(np.max(y)):
         raise BioAssayError("Both X and Y must vary for Deming regression.")
 
-    slope, intercept = _deming_fit_closed(x, y, error_ratio)
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"), warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        slope, intercept = _deming_fit_closed(x, y, error_ratio)
+        if not (math.isfinite(slope) and math.isfinite(intercept)):
+            raise BioAssayError(
+                "Deming regression overflowed float64 due to extreme magnitudes; rescale inputs first."
+            )
 
-    # Leave-one-out jackknife SE & t_{n-2} 95% CI (standard CLSI EP09 / Prism method)
-    jk_slopes = np.empty(n, dtype=np.float64)
-    jk_ints = np.empty(n, dtype=np.float64)
-    idx_all = np.arange(n)
-    for i in range(n):
-        m = idx_all != i
-        s_i, b_i = _deming_fit_closed(x[m], y[m], error_ratio)
-        jk_slopes[i] = s_i
-        jk_ints[i] = b_i
+        # Leave-one-out jackknife SE & t_{n-2} 95% CI (standard CLSI EP09 / Prism method)
+        jk_slopes = np.empty(n, dtype=np.float64)
+        jk_ints = np.empty(n, dtype=np.float64)
+        idx_all = np.arange(n)
+        for i in range(n):
+            m = idx_all != i
+            s_i, b_i = _deming_fit_closed(x[m], y[m], error_ratio)
+            jk_slopes[i] = s_i
+            jk_ints[i] = b_i
 
-    se_slope = math.sqrt(((n - 1.0) / n) * float(np.sum((jk_slopes - np.mean(jk_slopes)) ** 2)))
-    se_int = math.sqrt(((n - 1.0) / n) * float(np.sum((jk_ints - np.mean(jk_ints)) ** 2)))
-    t_crit = float(scipy_stats.t.ppf(1.0 - alpha / 2.0, n - 2))
+        se_slope = math.sqrt(((n - 1.0) / n) * float(np.sum((jk_slopes - np.mean(jk_slopes)) ** 2)))
+        se_int = math.sqrt(((n - 1.0) / n) * float(np.sum((jk_ints - np.mean(jk_ints)) ** 2)))
+        t_crit = float(scipy_stats.t.ppf(1.0 - alpha / 2.0, n - 2))
 
     slope_ci = [slope - t_crit * se_slope, slope + t_crit * se_slope]
     int_ci = [intercept - t_crit * se_int, intercept + t_crit * se_int]
@@ -849,39 +867,46 @@ def run_outlier_detection(
         k_lim = 1 if method == "grubbs" else min(max_outliers if max_outliers else max(1, int(n * 0.2)), n - 3)
         remaining_pos = list(range(n))
         steps: list[dict[str, Any]] = []
-        for step_i in range(1, k_lim + 1):
-            cur = y_vals[remaining_pos]
-            ni = len(cur)
-            sd_i = float(np.std(cur, ddof=1))
-            if sd_i <= 1e-15:
-                break
-            mu_i = float(np.mean(cur))
-            abs_dev = np.abs(cur - mu_i)
-            loc_max = int(np.argmax(abs_dev))
-            g_stat = float(abs_dev[loc_max] / sd_i)
-            p_adj_tail = alpha / (2.0 * ni)
-            t_crit = float(scipy_stats.t.ppf(1.0 - p_adj_tail, ni - 2))
-            g_crit = ((ni - 1.0) / math.sqrt(ni)) * math.sqrt((t_crit * t_crit) / (ni - 2.0 + t_crit * t_crit))
-            # Exact two-sided Grubbs p-value from G_stat
-            denom_t = ((ni - 1.0) ** 2) / ni - g_stat * g_stat
-            if denom_t <= 0.0:
-                p_val = 0.0
-            else:
-                t_obs = math.sqrt((ni - 2.0) * (g_stat * g_stat) / denom_t)
-                p_val = min(1.0, 2.0 * ni * float(scipy_stats.t.sf(t_obs, ni - 2)))
+        with np.errstate(divide="ignore", invalid="ignore", over="ignore"), warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            for step_i in range(1, k_lim + 1):
+                cur = y_vals[remaining_pos]
+                ni = len(cur)
+                # Grubbs' G = max|x - mean| / sd is scale-invariant; rescale if magnitudes risk float64 overflow
+                max_abs = float(np.max(np.abs(cur)))
+                cur_work = (cur / max_abs) if max_abs > 1e100 else cur
+                sd_i = float(np.std(cur_work, ddof=1))
+                if not math.isfinite(sd_i) or sd_i <= 1e-15:
+                    break
+                mu_i = float(np.mean(cur_work))
+                if not math.isfinite(mu_i):
+                    break
+                abs_dev = np.abs(cur_work - mu_i)
+                loc_max = int(np.argmax(abs_dev))
+                g_stat = float(abs_dev[loc_max] / sd_i)
+                p_adj_tail = alpha / (2.0 * ni)
+                t_crit = float(scipy_stats.t.ppf(1.0 - p_adj_tail, ni - 2))
+                g_crit = ((ni - 1.0) / math.sqrt(ni)) * math.sqrt((t_crit * t_crit) / (ni - 2.0 + t_crit * t_crit))
+                # Exact two-sided Grubbs p-value from G_stat
+                denom_t = ((ni - 1.0) ** 2) / ni - g_stat * g_stat
+                if denom_t <= 0.0:
+                    p_val = 0.0
+                else:
+                    t_obs = math.sqrt((ni - 2.0) * (g_stat * g_stat) / denom_t)
+                    p_val = min(1.0, 2.0 * ni * float(scipy_stats.t.sf(t_obs, ni - 2)))
 
-            orig_pos = remaining_pos.pop(loc_max)
-            steps.append(
-                {
-                    "step": step_i,
-                    "row_index": row_indices[orig_pos],
-                    "value": safe_float(y_vals[orig_pos]),
-                    "g_stat": safe_float(g_stat),
-                    "g_crit": safe_float(g_crit),
-                    "p_value": safe_float(p_val),
-                    "exceeds_crit": bool(g_stat > g_crit),
-                }
-            )
+                orig_pos = remaining_pos.pop(loc_max)
+                steps.append(
+                    {
+                        "step": step_i,
+                        "row_index": row_indices[orig_pos],
+                        "value": safe_float(y_vals[orig_pos]),
+                        "g_stat": safe_float(g_stat),
+                        "g_crit": safe_float(g_crit),
+                        "p_value": safe_float(p_val),
+                        "exceeds_crit": bool(math.isfinite(g_stat) and g_stat > g_crit),
+                    }
+                )
 
         # Rosner ESD rule: find largest step r where G_r > G_crit_r, then flag steps 1..r
         last_sig = 0
@@ -895,41 +920,55 @@ def run_outlier_detection(
         # Motulsky & Brown (2006) ROUT: Cauchy-loss robust fit + RSDR + BH FDR at Q
         if not (0.0 < q_fdr < 0.5):
             raise BioAssayError("ROUT Q (FDR threshold) must lie strictly between 0 and 0.5 (default 0.01).")
-        if x_vals is not None:
-            k_params = 2
-            med_y = float(np.median(y_vals))
-            mad_s = max(float(np.median(np.abs(y_vals - med_y))) * 1.4826, 1e-6)
-            res = optimize.least_squares(
-                lambda th: th[0] + th[1] * x_vals - y_vals,
-                x0=np.array([med_y, 0.0], dtype=np.float64),
-                loss="cauchy",
-                f_scale=mad_s,
-            )
-            residuals = y_vals - (float(res.x[0]) + float(res.x[1]) * x_vals)
-            fit_center = {"intercept": safe_float(res.x[0]), "slope": safe_float(res.x[1])}
-        else:
-            k_params = 1
-            med_y = float(np.median(y_vals))
-            mad_s = max(float(np.median(np.abs(y_vals - med_y))) * 1.4826, 1e-6)
-            res = optimize.least_squares(
-                lambda th: th[0] - y_vals,
-                x0=np.array([med_y], dtype=np.float64),
-                loss="cauchy",
-                f_scale=mad_s,
-            )
-            residuals = y_vals - float(res.x[0])
-            fit_center = {"robust_mean": safe_float(res.x[0])}
+        with np.errstate(divide="ignore", invalid="ignore", over="ignore"), warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            max_abs_y = float(np.max(np.abs(y_vals)))
+            y_scale = max_abs_y if max_abs_y > 1e100 else 1.0
+            y_work = y_vals / y_scale
+            if x_vals is not None:
+                k_params = 2
+                max_abs_x = float(np.max(np.abs(x_vals)))
+                x_scale = max_abs_x if max_abs_x > 1e100 else 1.0
+                x_work = x_vals / x_scale
+                med_y = float(np.median(y_work))
+                mad_s = max(float(np.median(np.abs(y_work - med_y))) * 1.4826, 1e-6)
+                res = optimize.least_squares(
+                    lambda th: th[0] + th[1] * x_work - y_work,
+                    x0=np.array([med_y, 0.0], dtype=np.float64),
+                    loss="cauchy",
+                    f_scale=mad_s,
+                )
+                residuals_work = y_work - (float(res.x[0]) + float(res.x[1]) * x_work)
+                residuals = residuals_work * y_scale
+                fit_center = {
+                    "intercept": safe_float(float(res.x[0]) * y_scale),
+                    "slope": safe_float(float(res.x[1]) * (y_scale / x_scale)),
+                }
+            else:
+                k_params = 1
+                med_y = float(np.median(y_work))
+                mad_s = max(float(np.median(np.abs(y_work - med_y))) * 1.4826, 1e-6)
+                res = optimize.least_squares(
+                    lambda th: th[0] - y_work,
+                    x0=np.array([med_y], dtype=np.float64),
+                    loss="cauchy",
+                    f_scale=mad_s,
+                )
+                residuals_work = y_work - float(res.x[0])
+                residuals = residuals_work * y_scale
+                fit_center = {"robust_mean": safe_float(float(res.x[0]) * y_scale)}
 
-        abs_res = np.abs(residuals)
-        dof = max(n - k_params, 1)
-        p68 = float(np.percentile(abs_res, 68.2689492))
-        rsdr = p68 * (n / float(dof))
-        if rsdr <= 1e-15:
-            p_vals = np.where(abs_res > 1e-12, 0.0, 1.0)
-            t_stats = np.where(abs_res > 1e-12, 1e9, 0.0)
-        else:
-            t_stats = abs_res / rsdr
-            p_vals = 2.0 * scipy_stats.t.sf(t_stats, dof)
+            abs_res_work = np.abs(residuals_work)
+            dof = max(n - k_params, 1)
+            p68_work = float(np.percentile(abs_res_work, 68.2689492))
+            rsdr_work = p68_work * (n / float(dof))
+            rsdr = rsdr_work * y_scale
+            if not math.isfinite(rsdr_work) or rsdr_work <= 1e-15:
+                p_vals = np.where(abs_res_work > 1e-12, 0.0, 1.0)
+                t_stats = np.where(abs_res_work > 1e-12, 1e9, 0.0)
+            else:
+                t_stats = abs_res_work / rsdr_work
+                p_vals = 2.0 * scipy_stats.t.sf(t_stats, dof)
 
         # Motulsky & Brown step-up FDR over top 30% residuals (max possible outlier fraction)
         order = np.argsort(p_vals, kind="mergesort")
@@ -1304,62 +1343,81 @@ def run_cytometry_gate(
 
     x_v = x_raw[valid]
     y_v = y_raw[valid]
-    if transform == "arcsinh":
-        x_t = np.arcsinh(x_v / cofactor)
-        y_t = np.arcsinh(y_v / cofactor)
-    else:
-        x_t = x_v.copy()
-        y_t = y_v.copy()
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"), warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        if transform == "arcsinh":
+            x_t = np.arcsinh(x_v / cofactor)
+            y_t = np.arcsinh(y_v / cofactor)
+        else:
+            x_t = x_v.copy()
+            y_t = y_v.copy()
 
-    row_indices = [int(idx) if isinstance(idx, (int, np.integer)) else i for i, idx in enumerate(df.index[valid])]
+        row_indices = [int(idx) if isinstance(idx, (int, np.integer)) else i for i, idx in enumerate(df.index[valid])]
 
-    if gate_type == "rect":
-        if rect_bounds is None:
-            # Default upper-right quadrant at channel medians
-            rect_bounds = {
-                "x_min": float(np.median(x_t)),
-                "x_max": float(np.max(x_t)),
-                "y_min": float(np.median(y_t)),
-                "y_max": float(np.max(y_t)),
+        if gate_type == "rect":
+            if rect_bounds is None:
+                # Default upper-right quadrant at channel medians
+                rect_bounds = {
+                    "x_min": float(np.median(x_t)),
+                    "x_max": float(np.max(x_t)),
+                    "y_min": float(np.median(y_t)),
+                    "y_max": float(np.max(y_t)),
+                }
+            try:
+                x_min, x_max = float(rect_bounds["x_min"]), float(rect_bounds["x_max"])
+                y_min, y_max = float(rect_bounds["y_min"]), float(rect_bounds["y_max"])
+            except (KeyError, TypeError, ValueError) as exc:
+                raise BioAssayError("rect_bounds must define numeric 'x_min', 'x_max', 'y_min', and 'y_max'.") from exc
+            if not all(math.isfinite(v) for v in (x_min, x_max, y_min, y_max)) or x_min > x_max or y_min > y_max:
+                raise BioAssayError("Invalid rectangular gate bounds (must be finite with min <= max).")
+            in_gate = (x_t >= x_min) & (x_t <= x_max) & (y_t >= y_min) & (y_t <= y_max)
+            gate_geometry: dict[str, Any] = {
+                "type": "rect",
+                "x_min": safe_float(x_min),
+                "x_max": safe_float(x_max),
+                "y_min": safe_float(y_min),
+                "y_max": safe_float(y_max),
             }
-        x_min, x_max = float(rect_bounds["x_min"]), float(rect_bounds["x_max"])
-        y_min, y_max = float(rect_bounds["y_min"]), float(rect_bounds["y_max"])
-        if x_min > x_max or y_min > y_max:
-            raise BioAssayError("Invalid rectangular gate bounds (min must be <= max).")
-        in_gate = (x_t >= x_min) & (x_t <= x_max) & (y_t >= y_min) & (y_t <= y_max)
-        gate_geometry: dict[str, Any] = {
-            "type": "rect",
-            "x_min": safe_float(x_min),
-            "x_max": safe_float(x_max),
-            "y_min": safe_float(y_min),
-            "y_max": safe_float(y_max),
-        }
-    elif gate_type == "polygon":
-        if not polygon_vertices or len(polygon_vertices) < 3:
-            raise BioAssayError("Polygon gate requires at least 3 [x, y] vertices.")
-        in_gate = _points_in_polygon(x_t, y_t, polygon_vertices)
-        gate_geometry = {"type": "polygon", "vertices": [[safe_float(p[0]), safe_float(p[1])] for p in polygon_vertices]}
-    else:
-        raise BioAssayError(f"Unsupported gate_type {gate_type!r}. Choose 'rect' or 'polygon'.")
+        elif gate_type == "polygon":
+            if not polygon_vertices or len(polygon_vertices) < 3:
+                raise BioAssayError("Polygon gate requires at least 3 [x, y] vertices.")
+            in_gate = _points_in_polygon(x_t, y_t, polygon_vertices)
+            gate_geometry = {"type": "polygon", "vertices": [[safe_float(p[0]), safe_float(p[1])] for p in polygon_vertices]}
+        else:
+            raise BioAssayError(f"Unsupported gate_type {gate_type!r}. Choose 'rect' or 'polygon'.")
 
-    n_parent = int(len(x_t))
-    n_gated = int(np.sum(in_gate))
-    pct_parent = 100.0 * n_gated / n_parent
+        n_parent = int(len(x_t))
+        n_gated = int(np.sum(in_gate))
+        pct_parent = 100.0 * n_gated / n_parent
 
-    def _chan_stats(arr: np.ndarray) -> dict[str, Optional[float]]:
-        if len(arr) == 0:
-            return {"mean": None, "median_mfi": None, "sd": None, "cv_pct": None}
-        mu = float(np.mean(arr))
-        med = float(np.median(arr))
-        sd = float(np.std(arr, ddof=1)) if len(arr) >= 2 else None
-        cv = (100.0 * sd / abs(mu)) if (sd is not None and abs(mu) > 1e-12) else None
-        return {"mean": safe_float(mu), "median_mfi": safe_float(med), "sd": safe_float(sd), "cv_pct": safe_float(cv)}
+        def _chan_stats(arr: np.ndarray) -> dict[str, Optional[float]]:
+            if len(arr) == 0:
+                return {"mean": None, "median_mfi": None, "sd": None, "cv_pct": None}
+            mu = float(np.mean(arr))
+            med = float(np.median(arr))
+            sd = float(np.std(arr, ddof=1)) if len(arr) >= 2 else None
+            cv = (
+                (100.0 * sd / abs(mu))
+                if (sd is not None and math.isfinite(sd) and math.isfinite(mu) and abs(mu) > 1e-12)
+                else None
+            )
+            return {"mean": safe_float(mu), "median_mfi": safe_float(med), "sd": safe_float(sd), "cv_pct": safe_float(cv)}
 
-    # 2D density contour histogram
-    bins = max(10, min(int(grid_bins), 80))
-    hist2d, x_edges, y_edges = np.histogram2d(x_t, y_t, bins=bins)
-    x_centers = 0.5 * (x_edges[:-1] + x_edges[1:])
-    y_centers = 0.5 * (y_edges[:-1] + y_edges[1:])
+        # 2D density contour histogram
+        bins = max(10, min(int(grid_bins), 80))
+        x_span = float(np.max(x_t)) - float(np.min(x_t))
+        y_span = float(np.max(y_t)) - float(np.min(y_t))
+        if not (math.isfinite(x_span) and math.isfinite(y_span)):
+            raise BioAssayError(
+                "Cytometry channel span overflowed float64; enable transform='arcsinh' or rescale extreme values."
+            )
+        hist2d, x_edges, y_edges = np.histogram2d(x_t, y_t, bins=bins)
+        x_centers = 0.5 * (x_edges[:-1] + x_edges[1:])
+        y_centers = 0.5 * (y_edges[:-1] + y_edges[1:])
+        x_stats_gated = _chan_stats(x_t[in_gate])
+        y_stats_gated = _chan_stats(y_t[in_gate])
+        x_stats_raw_gated = _chan_stats(x_v[in_gate])
+        y_stats_raw_gated = _chan_stats(y_v[in_gate])
 
     gated_row_indices = [row_indices[i] for i in np.flatnonzero(in_gate).tolist()]
 
@@ -1374,10 +1432,10 @@ def run_cytometry_gate(
             "n_parent": n_parent,
             "n_gated": n_gated,
             "pct_parent": safe_float(pct_parent),
-            "x_stats_gated": _chan_stats(x_t[in_gate]),
-            "y_stats_gated": _chan_stats(y_t[in_gate]),
-            "x_stats_raw_gated": _chan_stats(x_v[in_gate]),
-            "y_stats_raw_gated": _chan_stats(y_v[in_gate]),
+            "x_stats_gated": x_stats_gated,
+            "y_stats_gated": y_stats_gated,
+            "x_stats_raw_gated": x_stats_raw_gated,
+            "y_stats_raw_gated": y_stats_raw_gated,
             "density_grid": {
                 "x_centers": [safe_float(v) for v in x_centers],
                 "y_centers": [safe_float(v) for v in y_centers],
@@ -1420,41 +1478,50 @@ def run_marker_selection(
 
     rows: list[dict[str, Any]] = []
     raw_ps: list[float] = []
-    for c in cols:
-        vals = extract_numeric_series(df, c, c)
-        va = vals[mask_a & np.isfinite(vals)]
-        vb = vals[mask_b & np.isfinite(vals)]
-        if len(va) < 2 or len(vb) < 2:
-            continue
-        mu_a, mu_b = float(np.mean(va)), float(np.mean(vb))
-        sd_a, sd_b = float(np.std(va, ddof=1)), float(np.std(vb, ddof=1))
-        denom = sd_a + sd_b
-        snr = ((mu_a - mu_b) / denom) if denom > 1e-15 else (0.0 if abs(mu_a - mu_b) <= 1e-15 else None)
-        if float(np.ptp(va)) == 0.0 and float(np.ptp(vb)) == 0.0:
-            t_stat = 0.0 if mu_a == mu_b else None
-            p_val = 1.0 if mu_a == mu_b else 0.0
-        else:
-            t_res = scipy_stats.ttest_ind(va, vb, equal_var=False)
-            t_stat = safe_float(t_res.statistic)
-            p_val = float(t_res.pvalue) if math.isfinite(float(t_res.pvalue)) else 1.0
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"), warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        for c in cols:
+            vals = extract_numeric_series(df, c, c)
+            va = vals[mask_a & np.isfinite(vals)]
+            vb = vals[mask_b & np.isfinite(vals)]
+            if len(va) < 2 or len(vb) < 2:
+                continue
+            # Both SNR and Welch's t-test are scale-invariant; rescale if magnitudes risk float64 overflow
+            max_abs = max(float(np.max(np.abs(va))), float(np.max(np.abs(vb))))
+            scale = max_abs if max_abs > 1e100 else 1.0
+            va_w = va / scale
+            vb_w = vb / scale
+            mu_aw, mu_bw = float(np.mean(va_w)), float(np.mean(vb_w))
+            sd_aw, sd_bw = float(np.std(va_w, ddof=1)), float(np.std(vb_w, ddof=1))
+            mu_a, mu_b = mu_aw * scale, mu_bw * scale
+            sd_a, sd_b = sd_aw * scale, sd_bw * scale
+            denom_w = sd_aw + sd_bw
+            snr = ((mu_aw - mu_bw) / denom_w) if denom_w > 1e-15 else (0.0 if abs(mu_aw - mu_bw) <= 1e-15 else None)
+            if float(np.min(va_w)) == float(np.max(va_w)) and float(np.min(vb_w)) == float(np.max(vb_w)):
+                t_stat = 0.0 if mu_aw == mu_bw else None
+                p_val = 1.0 if mu_aw == mu_bw else 0.0
+            else:
+                t_res = scipy_stats.ttest_ind(va_w, vb_w, equal_var=False)
+                t_stat = safe_float(t_res.statistic)
+                p_val = float(t_res.pvalue) if math.isfinite(float(t_res.pvalue)) else 1.0
 
-        raw_ps.append(p_val)
-        rows.append(
-            {
-                "feature": c,
-                "n_a": int(len(va)),
-                "n_b": int(len(vb)),
-                "mean_a": safe_float(mu_a),
-                "sd_a": safe_float(sd_a),
-                "mean_b": safe_float(mu_b),
-                "sd_b": safe_float(sd_b),
-                "mean_diff": safe_float(mu_a - mu_b),
-                "snr": safe_float(snr),
-                "welch_t": t_stat,
-                "p_value": safe_float(p_val),
-                "p_formatted": format_p_value(safe_float(p_val)),
-            }
-        )
+            raw_ps.append(p_val)
+            rows.append(
+                {
+                    "feature": c,
+                    "n_a": int(len(va)),
+                    "n_b": int(len(vb)),
+                    "mean_a": safe_float(mu_a),
+                    "sd_a": safe_float(sd_a),
+                    "mean_b": safe_float(mu_b),
+                    "sd_b": safe_float(sd_b),
+                    "mean_diff": safe_float((mu_aw - mu_bw) * scale),
+                    "snr": safe_float(snr),
+                    "welch_t": t_stat,
+                    "p_value": safe_float(p_val),
+                    "p_formatted": format_p_value(safe_float(p_val)),
+                }
+            )
 
     if not rows:
         raise BioAssayError("No valid numeric feature columns had >= 2 finite observations per group.")

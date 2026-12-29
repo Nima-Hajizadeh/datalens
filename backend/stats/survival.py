@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import itertools
 import math
+import warnings
 from collections.abc import Sequence
 from typing import Any, Literal, Optional
 
@@ -141,36 +142,38 @@ def _compute_log_rank_all(
         raise BioAssayError("Log-rank test requires at least 2 groups with valid survival observations.")
 
     variants: dict[str, dict[str, Any]] = {}
-    for name, sm_wt in wt_map.items():
-        stat_val, p_val = survdiff(times, status, groups, weight_type=sm_wt)
-        variants[name] = {
-            "statistic": safe_float(stat_val),
-            "df": int(len(unique_groups) - 1),
-            "p_value": safe_float(p_val),
-            "p_formatted": format_p_value(safe_float(p_val)),
-        }
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"), warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        for name, sm_wt in wt_map.items():
+            stat_val, p_val = survdiff(times, status, groups, weight_type=sm_wt)
+            variants[name] = {
+                "statistic": safe_float(stat_val),
+                "df": int(len(unique_groups) - 1),
+                "p_value": safe_float(p_val),
+                "p_formatted": format_p_value(safe_float(p_val)),
+            }
 
-    # Pairwise BH-adjusted comparisons when >= 3 groups
-    pairwise: list[dict[str, Any]] = []
-    if len(unique_groups) >= 3:
-        raw_ps: list[float] = []
-        sm_wt = wt_map[weight_type]
-        for g1, g2 in itertools.combinations(unique_groups, 2):
-            m = (groups == g1) | (groups == g2)
-            st, pv = survdiff(times[m], status[m], groups[m], weight_type=sm_wt)
-            raw_ps.append(float(pv) if math.isfinite(float(pv)) else float("nan"))
-            pairwise.append(
-                {
-                    "group_a": str(g1),
-                    "group_b": str(g2),
-                    "statistic": safe_float(st),
-                    "p_value": safe_float(pv),
-                    "p_formatted": format_p_value(safe_float(pv)),
-                }
-            )
-        q_vals = bh_adjust(raw_ps)
-        for row, q in zip(pairwise, q_vals):
-            row["p_adj_bh"] = q
+        # Pairwise BH-adjusted comparisons when >= 3 groups
+        pairwise: list[dict[str, Any]] = []
+        if len(unique_groups) >= 3:
+            raw_ps: list[float] = []
+            sm_wt = wt_map[weight_type]
+            for g1, g2 in itertools.combinations(unique_groups, 2):
+                m = (groups == g1) | (groups == g2)
+                st, pv = survdiff(times[m], status[m], groups[m], weight_type=sm_wt)
+                raw_ps.append(float(pv) if math.isfinite(float(pv)) else float("nan"))
+                pairwise.append(
+                    {
+                        "group_a": str(g1),
+                        "group_b": str(g2),
+                        "statistic": safe_float(st),
+                        "p_value": safe_float(pv),
+                        "p_formatted": format_p_value(safe_float(pv)),
+                    }
+                )
+            q_vals = bh_adjust(raw_ps)
+            for row, q in zip(pairwise, q_vals):
+                row["p_adj_bh"] = q
 
     primary = variants[weight_type]
     return {
@@ -256,11 +259,13 @@ def run_kaplan_meier(
             event_times = np.array([], dtype=np.float64)
             event_probs = np.array([], dtype=np.float64)
         else:
-            sf = SurvfuncRight(t_g, e_g)
-            event_times = np.asarray(sf.surv_times, dtype=np.float64)
-            event_probs = np.asarray(sf.surv_prob, dtype=np.float64)
-            event_se = np.asarray(sf.surv_prob_se, dtype=np.float64)
-            ev_lo, ev_hi = _loglog_ci(event_probs, event_se, alpha=alpha)
+            with np.errstate(divide="ignore", invalid="ignore", over="ignore"), warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                sf = SurvfuncRight(t_g, e_g)
+                event_times = np.asarray(sf.surv_times, dtype=np.float64)
+                event_probs = np.asarray(sf.surv_prob, dtype=np.float64)
+                event_se = np.asarray(sf.surv_prob_se, dtype=np.float64)
+                ev_lo, ev_hi = _loglog_ci(event_probs, event_se, alpha=alpha)
 
             # Prepend (0, 1.0) if first event > 0, and extend flat step to max follow-up time
             t_list = list(event_times)
@@ -288,17 +293,19 @@ def run_kaplan_meier(
             ci_lo = np.array(lo_list, dtype=np.float64)
             ci_hi = np.array(hi_list, dtype=np.float64)
 
-            try:
-                med_val = sf.quantile(0.5)
-                median_surv = safe_float(med_val)
-            except Exception:
-                median_surv = None
-            try:
-                q_lo, q_hi = sf.quantile_ci(0.5, alpha=alpha)
-                med_lo = safe_float(q_lo)
-                med_hi = safe_float(q_hi)
-            except Exception:
-                med_lo, med_hi = None, None
+            with np.errstate(divide="ignore", invalid="ignore", over="ignore"), warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                try:
+                    med_val = sf.quantile(0.5)
+                    median_surv = safe_float(med_val)
+                except Exception:
+                    median_surv = None
+                try:
+                    q_lo, q_hi = sf.quantile_ci(0.5, alpha=alpha)
+                    med_lo = safe_float(q_lo)
+                    med_hi = safe_float(q_hi)
+                except Exception:
+                    med_lo, med_hi = None, None
 
         # Censored observation coordinates
         cens_times = np.sort(t_g[e_g == 0])
@@ -316,7 +323,8 @@ def run_kaplan_meier(
         )
 
         # Restricted mean survival time (area under KM step curve up to max_time_g)
-        rmst = float(np.sum(np.diff(step_t) * step_s[:-1])) if len(step_t) >= 2 else 0.0
+        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+            rmst = float(np.sum(np.diff(step_t) * step_s[:-1])) if len(step_t) >= 2 else 0.0
 
         curves.append(
             {
@@ -499,8 +507,12 @@ def run_cox_ph(
             encoded_frames.append(dums)
 
     X_df = pd.concat(encoded_frames, axis=1)
-    # Check zero variance columns
-    zero_var = [col for col in X_df.columns if float(np.ptp(X_df[col].to_numpy(dtype=np.float64))) == 0.0]
+    # Check zero variance columns (compare min == max to avoid overflow on extreme magnitudes)
+    zero_var = [
+        col
+        for col in X_df.columns
+        if float(np.min(X_df[col].to_numpy(dtype=np.float64))) == float(np.max(X_df[col].to_numpy(dtype=np.float64)))
+    ]
     if zero_var:
         raise BioAssayError(f"Covariate(s) {zero_var!r} have zero variance and cannot be included in Cox PH.")
     if X_df.shape[1] >= n_events:
@@ -514,69 +526,75 @@ def run_cox_ph(
     term_names = [str(c) for c in X_df.columns]
 
     try:
-        model = PHReg(times, X_mat, status=events, ties=ties)
-        res = model.fit()
+        with np.errstate(divide="ignore", invalid="ignore", over="ignore"), warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            model = PHReg(times, X_mat, status=events, ties=ties)
+            res = model.fit()
+            params = np.asarray(res.params, dtype=np.float64)
+            bse = np.asarray(res.bse, dtype=np.float64)
+            z_vals = np.asarray(res.tvalues, dtype=np.float64)
+            p_vals = np.asarray(res.pvalues, dtype=np.float64)
+            ci_raw = np.asarray(res.conf_int(alpha=alpha), dtype=np.float64)
+            llf = float(res.llf)
+            llf_null = float(model.loglike(np.zeros_like(params)))
+            linear_pred = X_mat @ params
     except Exception as exc:
         raise BioAssayError(f"Cox PH model failed to converge (possible complete separation or collinearity): {exc}")
 
-    params = np.asarray(res.params, dtype=np.float64)
-    bse = np.asarray(res.bse, dtype=np.float64)
-    z_vals = np.asarray(res.tvalues, dtype=np.float64)
-    p_vals = np.asarray(res.pvalues, dtype=np.float64)
-    ci_raw = np.asarray(res.conf_int(alpha=alpha), dtype=np.float64)
+    if not np.all(np.isfinite(params)):
+        raise BioAssayError("Cox PH model produced non-finite coefficients (possible separation or extreme scaling).")
 
-    llf = float(res.llf)
-    llf_null = float(model.loglike(np.zeros_like(params)))
-    lrt_stat = max(2.0 * (llf - llf_null), 0.0)
+    lrt_stat = max(2.0 * (llf - llf_null), 0.0) if (math.isfinite(llf) and math.isfinite(llf_null)) else float("nan")
     lrt_df = int(len(params))
-    lrt_p = float(scipy_stats.chi2.sf(lrt_stat, lrt_df))
+    lrt_p = float(scipy_stats.chi2.sf(lrt_stat, lrt_df)) if math.isfinite(lrt_stat) else float("nan")
 
     # Harrell's Concordance Index
-    linear_pred = X_mat @ params
-    c_index = _harrell_concordance_index(times, events, linear_pred)
+    c_index = _harrell_concordance_index(times, events, linear_pred) if np.all(np.isfinite(linear_pred)) else None
 
     # Proportional Hazards (PH) assumption check via Schoenfeld residuals vs survival time
     ph_checks: list[dict[str, Any]] = []
     warnings_list: list[str] = []
     ph_overall_status = "pass"
     try:
-        schoen = np.asarray(res.schoenfeld_residuals, dtype=np.float64)
-        if schoen.ndim == 1:
-            schoen = schoen[:, None]
-        ev_mask = (events == 1) & np.all(np.isfinite(schoen), axis=1)
-        t_ev = times[ev_mask]
-        s_ev = schoen[ev_mask]
-        # Rank/KM-transformed time (Grambsch-Therneau km transform) reduces extreme time-outlier leverage
-        km_ev = SurvfuncRight(times, events)
-        g_time = 1.0 - _eval_step_survival(
-            np.asarray(km_ev.surv_times, dtype=np.float64),
-            np.asarray(km_ev.surv_prob, dtype=np.float64),
-            t_ev,
-        )
-        if len(t_ev) >= 4 and float(np.ptp(g_time)) > 0.0:
-            for j, tname in enumerate(term_names):
-                sj = s_ev[:, j]
-                if float(np.ptp(sj)) > 0.0:
-                    r_val, p_ph = scipy_stats.pearsonr(g_time, sj)
-                    rho = safe_float(r_val)
-                    p_ph_f = safe_float(p_ph)
-                else:
-                    rho, p_ph_f = 0.0, 1.0
-                status_j = "violated" if (p_ph_f is not None and p_ph_f < 0.05) else "pass"
-                if status_j == "violated":
-                    ph_overall_status = "violated"
-                ph_checks.append(
-                    {
-                        "term": tname,
-                        "rho": rho,
-                        "p_value": p_ph_f,
-                        "p_formatted": format_p_value(p_ph_f),
-                        "status": status_j,
-                    }
-                )
-        else:
-            ph_overall_status = "caution"
-            warnings_list.append("Too few distinct event times (< 4) for Schoenfeld residual PH assumption check.")
+        with np.errstate(divide="ignore", invalid="ignore", over="ignore"), warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            schoen = np.asarray(res.schoenfeld_residuals, dtype=np.float64)
+            if schoen.ndim == 1:
+                schoen = schoen[:, None]
+            ev_mask = (events == 1) & np.all(np.isfinite(schoen), axis=1)
+            t_ev = times[ev_mask]
+            s_ev = schoen[ev_mask]
+            # Rank/KM-transformed time (Grambsch-Therneau km transform) reduces extreme time-outlier leverage
+            km_ev = SurvfuncRight(times, events)
+            g_time = 1.0 - _eval_step_survival(
+                np.asarray(km_ev.surv_times, dtype=np.float64),
+                np.asarray(km_ev.surv_prob, dtype=np.float64),
+                t_ev,
+            )
+            if len(t_ev) >= 4 and float(np.min(g_time)) < float(np.max(g_time)):
+                for j, tname in enumerate(term_names):
+                    sj = s_ev[:, j]
+                    if float(np.min(sj)) < float(np.max(sj)):
+                        r_val, p_ph = scipy_stats.pearsonr(g_time, sj)
+                        rho = safe_float(r_val)
+                        p_ph_f = safe_float(p_ph)
+                    else:
+                        rho, p_ph_f = 0.0, 1.0
+                    status_j = "violated" if (p_ph_f is not None and p_ph_f < 0.05) else "pass"
+                    if status_j == "violated":
+                        ph_overall_status = "violated"
+                    ph_checks.append(
+                        {
+                            "term": tname,
+                            "rho": rho,
+                            "p_value": p_ph_f,
+                            "p_formatted": format_p_value(p_ph_f),
+                            "status": status_j,
+                        }
+                    )
+            else:
+                ph_overall_status = "caution"
+                warnings_list.append("Too few distinct event times (< 4) for Schoenfeld residual PH assumption check.")
     except Exception:
         ph_overall_status = "caution"
         warnings_list.append("Schoenfeld residual PH check could not be evaluated on this dataset.")
@@ -611,11 +629,15 @@ def run_cox_ph(
     first = coef_rows[0]
     apa = (
         f"Cox proportional hazards regression (ties={ties}, n = {n_valid}, events = {n_events}) "
-        f"yielded global LRT χ²({lrt_df}) = {lrt_stat:.3f}, {format_p_value(lrt_p)}, "
+        f"yielded global LRT χ²({lrt_df}) = {lrt_stat:.3f}, {format_p_value(safe_float(lrt_p))}, "
         f"Harrell's C-index = {c_index:.4f}. "
         f"For {first['term']}, HR = {first['hr']:.3f} (95% CI [{first['hr_ci_low']:.3f}, {first['hr_ci_high']:.3f}], "
         f"Wald {first['p_formatted']})."
-        if c_index is not None and first["hr"] is not None and first["hr_ci_low"] is not None and first["hr_ci_high"] is not None
+        if math.isfinite(lrt_stat)
+        and c_index is not None
+        and first["hr"] is not None
+        and first["hr_ci_low"] is not None
+        and first["hr_ci_high"] is not None
         else f"Cox proportional hazards regression completed (n = {n_valid}, events = {n_events})."
     )
 
