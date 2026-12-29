@@ -3145,8 +3145,22 @@ def _render_token_extract_lines(
         return lines, extra_imports
 
     extra_imports.add("re")
-    pattern = str(params.get("pattern", ""))
-    compiled = re.compile(pattern)
+    raw_pattern = params.get("pattern")
+    if not isinstance(raw_pattern, str) or not raw_pattern.strip():
+        raise TransformError("Regex token extraction requires a non-empty 'pattern' string.")
+    if len(raw_pattern) > MAX_TOKEN_REGEX_LENGTH:
+        raise TransformError(
+            f"Regex pattern exceeds maximum length of {MAX_TOKEN_REGEX_LENGTH} characters."
+        )
+    try:
+        compiled = re.compile(raw_pattern)
+    except re.error as exc:
+        raise TransformError(f"Invalid regular expression {raw_pattern!r}: {exc}") from exc
+    if not compiled.groupindex:
+        raise TransformError(
+            "Regex pattern must include at least one named capture group, e.g. '(?P<plate>[^_]+)'."
+        )
+    pattern = raw_pattern
     field_names = [name for name, _ in sorted(compiled.groupindex.items(), key=lambda kv: kv[1])]
     lines.extend(
         [
@@ -3184,7 +3198,20 @@ def render_v3_transform_step_code(
         col = str(params.get("column", ""))
         raw_new = params.get("new_column")
         new_col = raw_new.strip() if isinstance(raw_new, str) and raw_new.strip() else f"{col}_arcsinh"
-        cofactor = float(params.get("cofactor", 5.0))
+        if "cofactor" in params:
+            raw_cof = params["cofactor"]
+            if (
+                isinstance(raw_cof, bool)
+                or not isinstance(raw_cof, (int, float, np.integer, np.floating))
+                or not math.isfinite(float(raw_cof))
+                or float(raw_cof) <= 0.0
+            ):
+                raise TransformError(
+                    f"Arcsinh preset requires a finite positive 'cofactor' (> 0), got {raw_cof!r}."
+                )
+            cofactor = float(raw_cof)
+        else:
+            cofactor = 5.0
         lines.extend(
             [
                 f"_arr = df[{col!r}].to_numpy(dtype=np.float64, na_value=np.nan)",
@@ -3319,7 +3346,14 @@ def render_v3_transform_step_code(
         unsel_lbl = raw_unsel.strip() if isinstance(raw_unsel, str) and raw_unsel.strip() else None
         merge_existing = bool(params.get("merge_into_existing", False))
         if match_mode == "row_indices":
-            sel_indices = [int(i) for i in (params.get("selected_indices") or [])]
+            raw_idx = params.get("selected_indices") or []
+            if not isinstance(raw_idx, list):
+                raise TransformError("Parameter 'selected_indices' must be a list of integers.")
+            sel_indices: list[int] = []
+            for item in raw_idx:
+                if isinstance(item, bool) or not isinstance(item, (int, np.integer)) or int(item) < 0:
+                    raise TransformError(f"Invalid row index {item!r} in 'selected_indices'.")
+                sel_indices.append(int(item))
             lines.append(f"_sel_mask = df.index.isin({sel_indices!r})")
         else:
             id_col = str(params.get("id_column", ""))

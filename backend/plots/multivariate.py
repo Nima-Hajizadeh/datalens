@@ -355,6 +355,11 @@ def _build_pca(
         plotted_df_idx = valid_idx
 
     plotted_rows = int(len(plotted_df_idx))
+    idx_vals = df_filtered.index.to_numpy()
+    plotted_row_ids = [
+        int(idx_vals[int(p)]) if isinstance(idx_vals[int(p)], (int, np.integer)) else int(p)
+        for p in plotted_df_idx.tolist()
+    ]
     trace_type = "scattergl" if plotted_rows > SCATTER_GL_THRESHOLD else "scatter"
     marker_size = 6 if plotted_rows <= SCATTER_GL_THRESHOLD else 5
 
@@ -428,6 +433,7 @@ def _build_pca(
             "name": "Samples",
             "x": x_plot.tolist(),
             "y": y_plot.tolist(),
+            "customdata": plotted_row_ids,
             "marker": {"color": theme["primary"], "size": marker_size, "opacity": 0.85},
             "hovertemplate": "<br>".join(hover_parts) + "<extra></extra>",
         }
@@ -455,6 +461,7 @@ def _build_pca(
                 "name": grp_esc,
                 "x": x_plot[pos_arr].tolist(),
                 "y": y_plot[pos_arr].tolist(),
+                "customdata": [plotted_row_ids[i] for i in pos],
                 "marker": {"color": color_map[grp], "size": marker_size, "opacity": 0.85},
                 "hovertemplate": "<br>".join(hover_parts) + "<extra></extra>",
             }
@@ -482,6 +489,7 @@ def _build_pca(
                 "name": grp_esc,
                 "x": x_plot[pos_arr].tolist(),
                 "y": y_plot[pos_arr].tolist(),
+                "customdata": [plotted_row_ids[i] for i in pos],
                 "marker": {
                     "color": theme["primary"],
                     "symbol": shape_map[grp],
@@ -518,6 +526,7 @@ def _build_pca(
                     "name": f"{c_esc} / {s_esc}",
                     "x": x_plot[pos_arr].tolist(),
                     "y": y_plot[pos_arr].tolist(),
+                    "customdata": [plotted_row_ids[i] for i in pos],
                     "marker": {
                         "color": color_map[c_grp],
                         "symbol": shape_map[s_grp],
