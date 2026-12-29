@@ -15,6 +15,7 @@ Built purely on NumPy/SciPy (Pyodide 314.0.8 + local FastAPI parity) with determ
 from __future__ import annotations
 
 import math
+import warnings
 from collections.abc import Sequence
 from typing import Any, Literal, Optional
 
@@ -60,11 +61,27 @@ def _prepare_feature_matrix(
     row_indices = [int(idx) if isinstance(idx, (int, np.integer)) else i for i, idx in enumerate(kept_idx)]
 
     if standardize:
-        mu = np.mean(X, axis=0)
-        sd = np.std(X, axis=0, ddof=0)
-        nonzero = sd > 1e-12
-        X = X - mu
-        X[:, nonzero] /= sd[nonzero]
+        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+            if float(np.max(np.abs(X))) > 1e100:
+                # Column-wise scale-invariant Z-scoring avoids float64 overflow on ±1e308 inputs
+                for j in range(X.shape[1]):
+                    col = X[:, j]
+                    max_abs = float(np.max(np.abs(col)))
+                    col_work = (col / max_abs) if max_abs > 1e100 else col
+                    mu_j = float(np.mean(col_work))
+                    sd_j = float(np.std(col_work, ddof=0))
+                    if math.isfinite(sd_j) and sd_j > 1e-12:
+                        X[:, j] = (col_work - mu_j) / sd_j
+                    elif math.isfinite(mu_j):
+                        X[:, j] = col_work - mu_j
+                    else:
+                        X[:, j] = 0.0
+            else:
+                mu = np.mean(X, axis=0)
+                sd = np.std(X, axis=0, ddof=0)
+                nonzero = sd > 1e-12
+                X = X - mu
+                X[:, nonzero] /= sd[nonzero]
 
     return X, row_indices, cols, excluded
 
@@ -245,59 +262,65 @@ def run_kmeans(
     if k >= n:
         raise BioAssayError(f"Number of clusters k ({k}) must be strictly less than valid rows ({n}).")
 
-    labels, centroids, inertia, n_iters = _kmeans_best(X, k, n_init=n_init, seed=seed)
-
-    # Elbow curve (k = 2 .. elbow_max) — strictly enforce monotone-nonincreasing via shared restarts
-    elbow_max = min(k_max if k_max is not None else max(k + 3, 8), min(12, n - 1))
-    elbow_curve: list[dict[str, Any]] = []
-    for ki in range(2, elbow_max + 1):
-        if ki == k:
-            elbow_curve.append({"k": ki, "inertia": safe_float(inertia)})
-        else:
-            _, _, iner_i, _ = _kmeans_best(X, ki, n_init=min(n_init, 5), seed=seed)
-            elbow_curve.append({"k": ki, "inertia": safe_float(iner_i)})
-
-    warnings_list: list[str] = []
-    silhouette_score: Optional[float] = None
-    silhouette_per_cluster: list[Optional[float]] = []
-    silhouette_status = "computed"
-
-    if compute_silhouette:
-        if mode == "browser" and n > BROWSER_KMEANS_SILHOUETTE_MAX_ROWS:
-            silhouette_status = "local_only"
-            warnings_list.append(
-                f"Local-only: exact silhouette score on N={n} rows exceeds browser Pyodide cap "
-                f"(N <= {BROWSER_KMEANS_SILHOUETTE_MAX_ROWS}). Run locally for exact silhouette without sampling."
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"), warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        labels, centroids, inertia, n_iters = _kmeans_best(X, k, n_init=n_init, seed=seed)
+        if not math.isfinite(inertia):
+            raise BioAssayError(
+                "k-Means inertia overflowed float64 due to extreme unstandardized feature magnitudes; enable standardize=True."
             )
+
+        # Elbow curve (k = 2 .. elbow_max) — strictly enforce monotone-nonincreasing via shared restarts
+        elbow_max = min(k_max if k_max is not None else max(k + 3, 8), min(12, n - 1))
+        elbow_curve: list[dict[str, Any]] = []
+        for ki in range(2, elbow_max + 1):
+            if ki == k:
+                elbow_curve.append({"k": ki, "inertia": safe_float(inertia)})
+            else:
+                _, _, iner_i, _ = _kmeans_best(X, ki, n_init=min(n_init, 5), seed=seed)
+                elbow_curve.append({"k": ki, "inertia": safe_float(iner_i)})
+
+        warnings_list: list[str] = []
+        silhouette_score: Optional[float] = None
+        silhouette_per_cluster: list[Optional[float]] = []
+        silhouette_status = "computed"
+
+        if compute_silhouette:
+            if mode == "browser" and n > BROWSER_KMEANS_SILHOUETTE_MAX_ROWS:
+                silhouette_status = "local_only"
+                warnings_list.append(
+                    f"Local-only: exact silhouette score on N={n} rows exceeds browser Pyodide cap "
+                    f"(N <= {BROWSER_KMEANS_SILHOUETTE_MAX_ROWS}). Run locally for exact silhouette without sampling."
+                )
+            else:
+                sil, per_c = _exact_silhouette(X, labels, k)
+                silhouette_score = safe_float(sil)
+                silhouette_per_cluster = per_c
         else:
-            sil, per_c = _exact_silhouette(X, labels, k)
-            silhouette_score = safe_float(sil)
-            silhouette_per_cluster = per_c
-    else:
-        silhouette_status = "disabled"
+            silhouette_status = "disabled"
 
-    # Un-standardized centroids in original feature units for biological interpretability
-    raw_mat = np.column_stack([extract_numeric_series(df, c, c) for c in cols])
-    raw_valid = raw_mat[np.all(np.isfinite(raw_mat), axis=1)]
-    clusters_summary: list[dict[str, Any]] = []
-    for c in range(k):
-        m = labels == c
-        cnt = int(np.sum(m))
-        orig_centroid = {cols[j]: safe_float(float(np.mean(raw_valid[m, j]))) if cnt > 0 else None for j in range(len(cols))}
-        std_centroid = {cols[j]: safe_float(centroids[c, j]) for j in range(len(cols))}
-        clusters_summary.append(
-            {
-                "cluster": f"Cluster_{c + 1}",
-                "cluster_id": int(c),
-                "size": cnt,
-                "pct": safe_float(100.0 * cnt / n),
-                "silhouette": silhouette_per_cluster[c] if c < len(silhouette_per_cluster) else None,
-                "centroid": orig_centroid,
-                "centroid_standardized": std_centroid,
-            }
-        )
+        # Un-standardized centroids in original feature units for biological interpretability
+        raw_mat = np.column_stack([extract_numeric_series(df, c, c) for c in cols])
+        raw_valid = raw_mat[np.all(np.isfinite(raw_mat), axis=1)]
+        clusters_summary: list[dict[str, Any]] = []
+        for c in range(k):
+            m = labels == c
+            cnt = int(np.sum(m))
+            orig_centroid = {cols[j]: safe_float(float(np.mean(raw_valid[m, j]))) if cnt > 0 else None for j in range(len(cols))}
+            std_centroid = {cols[j]: safe_float(centroids[c, j]) for j in range(len(cols))}
+            clusters_summary.append(
+                {
+                    "cluster": f"Cluster_{c + 1}",
+                    "cluster_id": int(c),
+                    "size": cnt,
+                    "pct": safe_float(100.0 * cnt / n),
+                    "silhouette": silhouette_per_cluster[c] if c < len(silhouette_per_cluster) else None,
+                    "centroid": orig_centroid,
+                    "centroid_standardized": std_centroid,
+                }
+            )
 
-    coords_2d, var_ratios = _project_2d(X)
+        coords_2d, var_ratios = _project_2d(X)
 
     apa = (
         f"k-Means++ clustering (k = {k}, n = {n}, features = {len(cols)}, standardize = {standardize}, seed = {seed}) "
@@ -442,82 +465,89 @@ def run_tsne(
         )
 
     # PCA pre-reduction to min(50, D) when D > 50 (standard van der Maaten 2008)
-    X_work = X
-    pca_reduced = False
-    if d > 50:
-        Xc = X - np.mean(X, axis=0)
-        u, s, _ = np.linalg.svd(Xc, full_matrices=False)
-        X_work = u[:, :50] * s[:50]
-        pca_reduced = True
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"), warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        X_work = X
+        pca_reduced = False
+        if d > 50:
+            Xc = X - np.mean(X, axis=0)
+            u, s, _ = np.linalg.svd(Xc, full_matrices=False)
+            X_work = u[:, :50] * s[:50]
+            pca_reduced = True
 
-    # Pairwise squared Euclidean distances
-    sum_x = np.sum(X_work * X_work, axis=1)
-    D_sq = np.maximum(sum_x[:, None] + sum_x[None, :] - 2.0 * (X_work @ X_work.T), 0.0)
-    np.fill_diagonal(D_sq, 0.0)
+        # Pairwise squared Euclidean distances
+        sum_x = np.sum(X_work * X_work, axis=1)
+        D_sq = np.maximum(sum_x[:, None] + sum_x[None, :] - 2.0 * (X_work @ X_work.T), 0.0)
+        np.fill_diagonal(D_sq, 0.0)
+        if not np.all(np.isfinite(D_sq)):
+            raise BioAssayError(
+                "t-SNE pairwise distances overflowed float64 due to extreme unstandardized feature magnitudes; enable standardize=True."
+            )
 
-    P_cond, max_entropy_err_bits = _compute_perplexity_affinities(D_sq, eff_perplexity, tol=1e-6)
-    P = (P_cond + P_cond.T) / (2.0 * n)
-    np.fill_diagonal(P, 0.0)
-    p_total = float(np.sum(P))
-    if p_total > 0.0:
-        P /= p_total
-    p_sum_check = float(np.sum(P))
-    P_safe = np.maximum(P, 1e-12)
+        P_cond, max_entropy_err_bits = _compute_perplexity_affinities(D_sq, eff_perplexity, tol=1e-6)
+        P = (P_cond + P_cond.T) / (2.0 * n)
+        np.fill_diagonal(P, 0.0)
+        p_total = float(np.sum(P))
+        if p_total > 0.0:
+            P /= p_total
+        p_sum_check = float(np.sum(P))
+        P_safe = np.maximum(P, 1e-12)
 
-    # Deterministic embedding initialization
-    rng = np.random.default_rng(seed)
-    if init == "pca":
-        coords_pca, _ = _project_2d(X_work)
-        scale = float(np.std(coords_pca[:, 0]))
-        Y = (coords_pca / scale * 1e-4) if scale > 1e-12 else rng.normal(0.0, 1e-4, size=(n, 2))
-        # Tiny deterministic jitter breaks exact duplicate points cleanly
-        Y = Y + rng.normal(0.0, 1e-6, size=(n, 2))
-    else:
-        Y = rng.normal(0.0, 1e-4, size=(n, 2))
+        # Deterministic embedding initialization
+        rng = np.random.default_rng(seed)
+        if init == "pca":
+            coords_pca, _ = _project_2d(X_work)
+            scale = float(np.std(coords_pca[:, 0]))
+            Y = (coords_pca / scale * 1e-4) if (math.isfinite(scale) and scale > 1e-12) else rng.normal(0.0, 1e-4, size=(n, 2))
+            # Tiny deterministic jitter breaks exact duplicate points cleanly
+            Y = Y + rng.normal(0.0, 1e-6, size=(n, 2))
+        else:
+            Y = rng.normal(0.0, 1e-4, size=(n, 2))
 
-    iY = np.zeros((n, 2), dtype=np.float64)
-    gains = np.ones((n, 2), dtype=np.float64)
-    min_gain = 0.01
-    exag_iters = min(100, n_iter // 4)
-    exag_factor = 4.0
+        iY = np.zeros((n, 2), dtype=np.float64)
+        gains = np.ones((n, 2), dtype=np.float64)
+        min_gain = 0.01
+        exag_iters = min(100, n_iter // 4)
+        exag_factor = 4.0
 
-    def _kl_div(Y_cur: np.ndarray) -> tuple[float, np.ndarray, np.ndarray]:
-        sy = np.sum(Y_cur * Y_cur, axis=1)
-        num_m = 1.0 / (1.0 + np.maximum(sy[:, None] + sy[None, :] - 2.0 * (Y_cur @ Y_cur.T), 0.0))
-        np.fill_diagonal(num_m, 0.0)
-        q_sum = float(np.sum(num_m))
-        Q_m = num_m / q_sum if q_sum > 0.0 else np.full_like(num_m, 1.0 / (n * (n - 1)))
-        Q_safe = np.maximum(Q_m, 1e-12)
-        kl_val = float(np.sum(P * np.log(P_safe / Q_safe)))
-        return kl_val, num_m, Q_m
+        def _kl_div(Y_cur: np.ndarray) -> tuple[float, np.ndarray, np.ndarray]:
+            sy = np.sum(Y_cur * Y_cur, axis=1)
+            num_m = 1.0 / (1.0 + np.maximum(sy[:, None] + sy[None, :] - 2.0 * (Y_cur @ Y_cur.T), 0.0))
+            np.fill_diagonal(num_m, 0.0)
+            q_sum = float(np.sum(num_m))
+            Q_m = num_m / q_sum if q_sum > 0.0 else np.full_like(num_m, 1.0 / (n * (n - 1)))
+            Q_safe = np.maximum(Q_m, 1e-12)
+            kl_val = float(np.sum(P * np.log(P_safe / Q_safe)))
+            return kl_val, num_m, Q_m
 
-    kl_history: list[dict[str, Any]] = []
-    kl_initial, _, _ = _kl_div(Y)
-    kl_history.append({"iter": 0, "kl": safe_float(kl_initial)})
+        kl_history: list[dict[str, Any]] = []
+        kl_initial, _, _ = _kl_div(Y)
+        kl_history.append({"iter": 0, "kl": safe_float(kl_initial)})
 
-    for it in range(1, n_iter + 1):
-        sy = np.sum(Y * Y, axis=1)
-        num = 1.0 / (1.0 + np.maximum(sy[:, None] + sy[None, :] - 2.0 * (Y @ Y.T), 0.0))
-        np.fill_diagonal(num, 0.0)
-        Q = num / float(np.sum(num))
-        Q_safe = np.maximum(Q, 1e-12)
+        for it in range(1, n_iter + 1):
+            sy = np.sum(Y * Y, axis=1)
+            num = 1.0 / (1.0 + np.maximum(sy[:, None] + sy[None, :] - 2.0 * (Y @ Y.T), 0.0))
+            np.fill_diagonal(num, 0.0)
+            q_sum_it = float(np.sum(num))
+            Q = num / q_sum_it if q_sum_it > 0.0 else np.full_like(num, 1.0 / (n * (n - 1)))
+            Q_safe = np.maximum(Q, 1e-12)
 
-        P_eff = P * exag_factor if it <= exag_iters else P
-        PQ = (P_eff - Q) * num
-        dY = 4.0 * (np.sum(PQ, axis=1, keepdims=True) * Y - (PQ @ Y))
+            P_eff = P * exag_factor if it <= exag_iters else P
+            PQ = (P_eff - Q) * num
+            dY = 4.0 * (np.sum(PQ, axis=1, keepdims=True) * Y - (PQ @ Y))
 
-        momentum = 0.5 if it <= exag_iters else 0.8
-        same_sign = (dY > 0.0) == (iY > 0.0)
-        gains = np.where(same_sign, gains * 0.8, gains + 0.2)
-        gains = np.maximum(gains, min_gain)
+            momentum = 0.5 if it <= exag_iters else 0.8
+            same_sign = (dY > 0.0) == (iY > 0.0)
+            gains = np.where(same_sign, gains * 0.8, gains + 0.2)
+            gains = np.maximum(gains, min_gain)
 
-        iY = momentum * iY - learning_rate * (gains * dY)
-        Y = Y + iY
-        Y = Y - np.mean(Y, axis=0)
+            iY = momentum * iY - learning_rate * (gains * dY)
+            Y = Y + iY
+            Y = Y - np.mean(Y, axis=0)
 
-        if it == exag_iters or it % 50 == 0 or it == n_iter:
-            kl_now = float(np.sum(P * np.log(P_safe / Q_safe)))
-            kl_history.append({"iter": it, "kl": safe_float(kl_now)})
+            if it == exag_iters or it % 50 == 0 or it == n_iter:
+                kl_now = float(np.sum(P * np.log(P_safe / Q_safe)))
+                kl_history.append({"iter": it, "kl": safe_float(kl_now)})
 
     kl_final = float(kl_history[-1]["kl"]) if kl_history and kl_history[-1]["kl"] is not None else 0.0
 

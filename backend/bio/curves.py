@@ -14,6 +14,7 @@ Implements:
 from __future__ import annotations
 
 import math
+import warnings
 from collections.abc import Mapping
 from typing import Any, Literal, Optional
 
@@ -685,49 +686,68 @@ def fit_standard_curve(
     curve_y: list[Optional[float]]
     metrics: dict[str, Optional[float]]
 
-    if model in ("4pl", "5pl"):
-        lx = np.log10(std_x)
-        pl_res = _fit_single_pl_curve(lx, std_y, model=model, weights=weights)
-        theta = pl_res.pop("_theta_full")
-        fit_params = {
-            "bottom": float(theta[0]),
-            "top": float(theta[1]),
-            "log10_c": float(theta[2]),
-            "hill_slope": float(theta[3]),
-            "asymmetry": float(theta[4]) if model == "5pl" else 1.0,
-        }
-        params_table = pl_res["parameters"]
-        curve_x = pl_res["curve_x"]
-        curve_y = pl_res["curve_y"]
-        metrics = pl_res["metrics"]
-    else:
-        deg = 1 if model == "linear" else 2
-        X_mat = np.vander(std_x, N=deg + 1, increasing=False)  # [x, 1] or [x^2, x, 1]
-        w_sqrt = np.sqrt(weights) if weights is not None else np.ones(len(std_x), dtype=np.float64)
-        Xw = X_mat * w_sqrt[:, None]
-        yw = std_y * w_sqrt
-        coef, _, _, _ = np.linalg.lstsq(Xw, yw, rcond=None)
-        y_pred = X_mat @ coef
-        resid_w = w_sqrt * (y_pred - std_y)
-        se, ci_lo, ci_hi = jacobian_covariance_and_ci(Xw, resid_w, coef)
-        metrics = compute_fit_metrics(std_y, y_pred, n_params=deg + 1, weights=weights)
-        grid_x_arr = np.linspace(std_min_x, std_max_x, 200)
-        grid_y_arr = np.polyval(coef, grid_x_arr)
-        curve_x = [safe_float(v) for v in grid_x_arr]
-        curve_y = [safe_float(v) for v in grid_y_arr]
-        if model == "linear":
-            fit_params = {"slope": float(coef[0]), "intercept": float(coef[1])}
-            params_table = [
-                make_param_entry("slope", coef[0], se[0], ci_lo[0], ci_hi[0]),
-                make_param_entry("intercept", coef[1], se[1], ci_lo[1], ci_hi[1]),
-            ]
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"), warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        if model in ("4pl", "5pl"):
+            lx = np.log10(std_x)
+            pl_res = _fit_single_pl_curve(lx, std_y, model=model, weights=weights)
+            theta = pl_res.pop("_theta_full")
+            fit_params = {
+                "bottom": float(theta[0]),
+                "top": float(theta[1]),
+                "log10_c": float(theta[2]),
+                "hill_slope": float(theta[3]),
+                "asymmetry": float(theta[4]) if model == "5pl" else 1.0,
+            }
+            params_table = pl_res["parameters"]
+            curve_x = pl_res["curve_x"]
+            curve_y = pl_res["curve_y"]
+            metrics = pl_res["metrics"]
         else:
-            fit_params = {"a": float(coef[0]), "b": float(coef[1]), "c": float(coef[2])}
-            params_table = [
-                make_param_entry("quadratic_a", coef[0], se[0], ci_lo[0], ci_hi[0]),
-                make_param_entry("linear_b", coef[1], se[1], ci_lo[1], ci_hi[1]),
-                make_param_entry("intercept_c", coef[2], se[2], ci_lo[2], ci_hi[2]),
-            ]
+            deg = 1 if model == "linear" else 2
+            X_mat = np.vander(std_x, N=deg + 1, increasing=False)  # [x, 1] or [x^2, x, 1]
+            if not np.all(np.isfinite(X_mat)):
+                raise BioAssayError(
+                    f"Standard curve ({model}) design matrix overflowed float64 due to extreme concentration magnitudes; rescale inputs first."
+                )
+            w_sqrt = np.sqrt(weights) if weights is not None else np.ones(len(std_x), dtype=np.float64)
+            Xw = X_mat * w_sqrt[:, None]
+            yw = std_y * w_sqrt
+            try:
+                coef, _, _, _ = np.linalg.lstsq(Xw, yw, rcond=None)
+            except np.linalg.LinAlgError as exc:
+                raise BioAssayError(f"Standard curve ({model}) failed to solve linear system: {exc}") from exc
+            if not np.all(np.isfinite(coef)):
+                raise BioAssayError(
+                    f"Standard curve ({model}) produced non-finite coefficients due to extreme concentration magnitudes; rescale inputs first."
+                )
+            y_pred = X_mat @ coef
+            resid_w = w_sqrt * (y_pred - std_y)
+            se, ci_lo, ci_hi = jacobian_covariance_and_ci(Xw, resid_w, coef)
+            metrics = compute_fit_metrics(std_y, y_pred, n_params=deg + 1, weights=weights)
+            span_x = std_max_x - std_min_x
+            if math.isfinite(span_x):
+                grid_x_arr = np.linspace(std_min_x, std_max_x, 200)
+            else:
+                mid_x = 0.5 * std_min_x + 0.5 * std_max_x
+                half_x = 0.5 * std_max_x - 0.5 * std_min_x
+                grid_x_arr = mid_x + np.linspace(-1.0, 1.0, 200) * half_x
+            grid_y_arr = np.polyval(coef, grid_x_arr)
+            curve_x = [safe_float(v) for v in grid_x_arr]
+            curve_y = [safe_float(v) for v in grid_y_arr]
+            if model == "linear":
+                fit_params = {"slope": float(coef[0]), "intercept": float(coef[1])}
+                params_table = [
+                    make_param_entry("slope", coef[0], se[0], ci_lo[0], ci_hi[0]),
+                    make_param_entry("intercept", coef[1], se[1], ci_lo[1], ci_hi[1]),
+                ]
+            else:
+                fit_params = {"a": float(coef[0]), "b": float(coef[1]), "c": float(coef[2])}
+                params_table = [
+                    make_param_entry("quadratic_a", coef[0], se[0], ci_lo[0], ci_hi[0]),
+                    make_param_entry("linear_b", coef[1], se[1], ci_lo[1], ci_hi[1]),
+                    make_param_entry("intercept_c", coef[2], se[2], ci_lo[2], ci_hi[2]),
+                ]
 
     # Standard back-calculation & % recovery check
     std_indices = np.flatnonzero(std_mask)
@@ -833,7 +853,7 @@ def fit_standard_curve(
         f"Fitted a {model.upper()} standard curve (weighting={weighting}, n={len(std_x)} standards, "
         f"LLOQ={std_min_x:.4g}, ULOQ={std_max_x:.4g}, R²={metrics['r2']:.4f}, RMSE={metrics['rmse']:.4g}) "
         f"and back-calculated {len(unknown_rows)} unknown replicate(s) across {len(unknown_summary)} sample(s)."
-        if metrics["r2"] is not None
+        if (metrics["r2"] is not None and metrics["rmse"] is not None)
         else f"Fitted {model.upper()} standard curve across {len(std_x)} standards."
     )
 

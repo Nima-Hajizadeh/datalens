@@ -299,119 +299,136 @@ def run_two_way_anova(
 
     # Use Sum contrasts for Type III so it matches R car::Anova(type=3) / Prism exactly
     formula = "_Y ~ C(_FA, Sum) * C(_FB, Sum)" if anova_type == 3 else "_Y ~ C(_FA) * C(_FB)"
-    fit = ols(formula, data=tmp).fit()
-    tbl = anova_lm(fit, typ=anova_type)
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"), warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        try:
+            fit = ols(formula, data=tmp).fit()
+            tbl = anova_lm(fit, typ=anova_type)
+        except Exception as exc:
+            raise BioAssayError(
+                f"Two-Way ANOVA could not be estimated (possible collinear factors or extreme magnitudes): {exc}"
+            ) from exc
 
-    ss_resid = float(tbl.loc["Residual", "sum_sq"])
-    df_resid = float(tbl.loc["Residual", "df"])
-    ms_resid = ss_resid / df_resid if df_resid > 0 else 0.0
+        ss_resid = float(tbl.loc["Residual", "sum_sq"])
+        df_resid = float(tbl.loc["Residual", "df"])
+        ms_resid = (ss_resid / df_resid) if (df_resid > 0 and math.isfinite(ss_resid)) else 0.0
 
-    label_map = {
-        "C(_FA)": factor_a_col,
-        "C(_FA, Sum)": factor_a_col,
-        "C(_FB)": factor_b_col,
-        "C(_FB, Sum)": factor_b_col,
-        "C(_FA):C(_FB)": f"{factor_a_col} × {factor_b_col}",
-        "C(_FA, Sum):C(_FB, Sum)": f"{factor_a_col} × {factor_b_col}",
-        "Residual": "Residual",
-    }
+        label_map = {
+            "C(_FA)": factor_a_col,
+            "C(_FA, Sum)": factor_a_col,
+            "C(_FB)": factor_b_col,
+            "C(_FB, Sum)": factor_b_col,
+            "C(_FA):C(_FB)": f"{factor_a_col} × {factor_b_col}",
+            "C(_FA, Sum):C(_FB, Sum)": f"{factor_a_col} × {factor_b_col}",
+            "Residual": "Residual",
+        }
 
-    anova_rows: list[dict[str, Any]] = []
-    for idx_name, row in tbl.iterrows():
-        key = str(idx_name)
-        if key == "Intercept":
-            continue
-        ss = float(row["sum_sq"])
-        df_v = float(row["df"])
-        f_v = safe_float(row["F"]) if "F" in row and not pd.isna(row["F"]) else None
-        p_v = safe_float(row["PR(>F)"]) if "PR(>F)" in row and not pd.isna(row["PR(>F)"]) else None
-        part_eta2 = safe_float(ss / (ss + ss_resid)) if (key != "Residual" and (ss + ss_resid) > 0.0) else None
-        anova_rows.append(
-            {
-                "source": label_map.get(key, key),
-                "sum_sq": safe_float(ss),
-                "df": safe_float(df_v),
-                "mean_sq": safe_float(ss / df_v) if df_v > 0 else None,
-                "f_stat": f_v,
-                "p_value": p_v,
-                "p_formatted": format_p_value(p_v),
-                "partial_eta_squared": part_eta2,
-            }
-        )
-
-    # Cell means & SD for interaction plot
-    cell_summaries: list[dict[str, Any]] = []
-    for la in levels_a:
-        for lb in levels_b:
-            vals = tmp[(tmp["_FA"] == la) & (tmp["_FB"] == lb)]["_Y"].to_numpy(dtype=np.float64)
-            cell_summaries.append(
+        anova_rows: list[dict[str, Any]] = []
+        for idx_name, row in tbl.iterrows():
+            key = str(idx_name)
+            if key == "Intercept":
+                continue
+            ss = float(row["sum_sq"])
+            df_v = float(row["df"])
+            f_v = safe_float(row["F"]) if "F" in row and not pd.isna(row["F"]) else None
+            p_v = safe_float(row["PR(>F)"]) if "PR(>F)" in row and not pd.isna(row["PR(>F)"]) else None
+            denom_eta = ss + ss_resid
+            part_eta2 = (
+                safe_float(ss / denom_eta)
+                if (key != "Residual" and math.isfinite(denom_eta) and denom_eta > 0.0)
+                else None
+            )
+            anova_rows.append(
                 {
-                    "factor_a": la,
-                    "factor_b": lb,
-                    "n": int(len(vals)),
-                    "mean": safe_float(float(np.mean(vals))) if len(vals) else None,
-                    "sd": safe_float(float(np.std(vals, ddof=1))) if len(vals) >= 2 else None,
-                    "sem": safe_float(float(np.std(vals, ddof=1) / math.sqrt(len(vals)))) if len(vals) >= 2 else None,
+                    "source": label_map.get(key, key),
+                    "sum_sq": safe_float(ss),
+                    "df": safe_float(df_v),
+                    "mean_sq": safe_float(ss / df_v) if df_v > 0 else None,
+                    "f_stat": f_v,
+                    "p_value": p_v,
+                    "p_formatted": format_p_value(p_v),
+                    "partial_eta_squared": part_eta2,
                 }
             )
 
-    # Post-hoc comparisons (Dunnett vs control on Factor A, or Sidak pairwise across Factor A within each Factor B)
-    posthoc_rows: list[dict[str, Any]] = []
-    if posthoc == "dunnett":
-        ctrl = control_group if (control_group and control_group in levels_a) else levels_a[0]
-        ctrl_vals = tmp[tmp["_FA"] == ctrl]["_Y"].to_numpy(dtype=np.float64)
-        other_levels = [la for la in levels_a if la != ctrl]
-        other_arrays = [tmp[tmp["_FA"] == la]["_Y"].to_numpy(dtype=np.float64) for la in other_levels]
-        if len(ctrl_vals) >= 2 and all(len(a) >= 2 for a in other_arrays):
-            d_res = scipy_stats.dunnett(*other_arrays, control=ctrl_vals, rng=RANDOM_SEED)
-            ci_d = d_res.confidence_interval()
-            for idx_o, la in enumerate(other_levels):
-                posthoc_rows.append(
+        # Cell means & SD for interaction plot
+        cell_summaries: list[dict[str, Any]] = []
+        for la in levels_a:
+            for lb in levels_b:
+                vals = tmp[(tmp["_FA"] == la) & (tmp["_FB"] == lb)]["_Y"].to_numpy(dtype=np.float64)
+                cell_summaries.append(
                     {
-                        "method": "Dunnett",
-                        "comparison": f"{la} vs {ctrl}",
-                        "mean_diff": safe_float(float(np.mean(other_arrays[idx_o]) - np.mean(ctrl_vals))),
-                        "statistic": safe_float(float(d_res.statistic[idx_o])),
-                        "p_adj": safe_float(float(d_res.pvalue[idx_o])),
-                        "p_formatted": format_p_value(safe_float(float(d_res.pvalue[idx_o]))),
-                        "ci_low": safe_float(float(ci_d.low[idx_o])),
-                        "ci_high": safe_float(float(ci_d.high[idx_o])),
-                    }
-                )
-    elif posthoc == "sidak" and ms_resid > 0.0 and df_resid > 0:
-        pairs = list(itertools.combinations(levels_a, 2))
-        m_tests = len(pairs) * len(levels_b)
-        for lb in levels_b:
-            for g1, g2 in pairs:
-                v1 = tmp[(tmp["_FA"] == g1) & (tmp["_FB"] == lb)]["_Y"].to_numpy(dtype=np.float64)
-                v2 = tmp[(tmp["_FA"] == g2) & (tmp["_FB"] == lb)]["_Y"].to_numpy(dtype=np.float64)
-                if len(v1) == 0 or len(v2) == 0:
-                    continue
-                diff = float(np.mean(v1) - np.mean(v2))
-                se = math.sqrt(ms_resid * (1.0 / len(v1) + 1.0 / len(v2)))
-                t_val = diff / se if se > 1e-15 else 0.0
-                p_raw = float(2.0 * scipy_stats.t.sf(abs(t_val), df_resid))
-                p_sidak = min(1.0, 1.0 - (1.0 - p_raw) ** m_tests)
-                posthoc_rows.append(
-                    {
-                        "method": "Sidak",
-                        "stratum": lb,
-                        "comparison": f"{g1} vs {g2} (at {lb})",
-                        "mean_diff": safe_float(diff),
-                        "se": safe_float(se),
-                        "t_stat": safe_float(t_val),
-                        "p_raw": safe_float(p_raw),
-                        "p_adj": safe_float(p_sidak),
-                        "p_formatted": format_p_value(safe_float(p_sidak)),
+                        "factor_a": la,
+                        "factor_b": lb,
+                        "n": int(len(vals)),
+                        "mean": safe_float(float(np.mean(vals))) if len(vals) else None,
+                        "sd": safe_float(float(np.std(vals, ddof=1))) if len(vals) >= 2 else None,
+                        "sem": safe_float(float(np.std(vals, ddof=1) / math.sqrt(len(vals)))) if len(vals) >= 2 else None,
                     }
                 )
 
+        # Post-hoc comparisons (Dunnett vs control on Factor A, or Sidak pairwise across Factor A within each Factor B)
+        posthoc_rows: list[dict[str, Any]] = []
+        if posthoc == "dunnett":
+            ctrl = control_group if (control_group and control_group in levels_a) else levels_a[0]
+            ctrl_vals = tmp[tmp["_FA"] == ctrl]["_Y"].to_numpy(dtype=np.float64)
+            other_levels = [la for la in levels_a if la != ctrl]
+            other_arrays = [tmp[tmp["_FA"] == la]["_Y"].to_numpy(dtype=np.float64) for la in other_levels]
+            if len(ctrl_vals) >= 2 and all(len(a) >= 2 for a in other_arrays):
+                d_res = scipy_stats.dunnett(*other_arrays, control=ctrl_vals, rng=RANDOM_SEED)
+                ci_d = d_res.confidence_interval()
+                for idx_o, la in enumerate(other_levels):
+                    posthoc_rows.append(
+                        {
+                            "method": "Dunnett",
+                            "comparison": f"{la} vs {ctrl}",
+                            "mean_diff": safe_float(float(np.mean(other_arrays[idx_o]) - np.mean(ctrl_vals))),
+                            "statistic": safe_float(float(d_res.statistic[idx_o])),
+                            "p_adj": safe_float(float(d_res.pvalue[idx_o])),
+                            "p_formatted": format_p_value(safe_float(float(d_res.pvalue[idx_o]))),
+                            "ci_low": safe_float(float(ci_d.low[idx_o])),
+                            "ci_high": safe_float(float(ci_d.high[idx_o])),
+                        }
+                    )
+        elif posthoc == "sidak" and math.isfinite(ms_resid) and ms_resid > 0.0 and df_resid > 0:
+            pairs = list(itertools.combinations(levels_a, 2))
+            m_tests = len(pairs) * len(levels_b)
+            for lb in levels_b:
+                for g1, g2 in pairs:
+                    v1 = tmp[(tmp["_FA"] == g1) & (tmp["_FB"] == lb)]["_Y"].to_numpy(dtype=np.float64)
+                    v2 = tmp[(tmp["_FA"] == g2) & (tmp["_FB"] == lb)]["_Y"].to_numpy(dtype=np.float64)
+                    if len(v1) == 0 or len(v2) == 0:
+                        continue
+                    diff = float(np.mean(v1) - np.mean(v2))
+                    se = math.sqrt(ms_resid * (1.0 / len(v1) + 1.0 / len(v2)))
+                    t_val = diff / se if (math.isfinite(se) and se > 1e-15) else 0.0
+                    p_raw = float(2.0 * scipy_stats.t.sf(abs(t_val), df_resid)) if math.isfinite(t_val) else float("nan")
+                    p_sidak = min(1.0, 1.0 - (1.0 - p_raw) ** m_tests) if math.isfinite(p_raw) else float("nan")
+                    posthoc_rows.append(
+                        {
+                            "method": "Sidak",
+                            "stratum": lb,
+                            "comparison": f"{g1} vs {g2} (at {lb})",
+                            "mean_diff": safe_float(diff),
+                            "se": safe_float(se),
+                            "t_stat": safe_float(t_val),
+                            "p_raw": safe_float(p_raw),
+                            "p_adj": safe_float(p_sidak),
+                            "p_formatted": format_p_value(safe_float(p_sidak)),
+                        }
+                    )
+
     apa_parts = [
-        f"{r['source']}: F({r['df']:.0f}, {df_resid:.0f}) = {r['f_stat']:.3f}, {r['p_formatted']} (ηp² = {r['partial_eta_squared']:.3f})"
+        f"{r['source']}: F({r['df']:.0f}, {df_resid:.0f}) = {r['f_stat']:.3f}, {r['p_formatted']}"
+        + (f" (ηp² = {r['partial_eta_squared']:.3f})" if r["partial_eta_squared"] is not None else "")
         for r in anova_rows
-        if r["source"] != "Residual" and r["f_stat"] is not None
+        if r["source"] != "Residual" and r["df"] is not None and r["f_stat"] is not None
     ]
-    apa = f"Two-Way ANOVA (Type {anova_type}, n = {len(tmp)}): " + "; ".join(apa_parts) + "."
+    apa = (
+        f"Two-Way ANOVA (Type {anova_type}, n = {len(tmp)}): " + "; ".join(apa_parts) + "."
+        if apa_parts
+        else f"Two-Way ANOVA (Type {anova_type}, n = {len(tmp)}) completed."
+    )
 
     return sanitize_json(
         {
@@ -1239,6 +1256,9 @@ def run_upset_analysis(
     bool_mat = np.zeros((n_rows, len(cols)), dtype=bool)
     for j, c in enumerate(cols):
         ser = df[c]
+        if int(ser.notna().sum()) == 0:
+            # All-missing column has zero set members (avoids float64.fillna("") Pandas4Warning)
+            continue
         if pd.api.types.is_bool_dtype(ser):
             bool_mat[:, j] = ser.fillna(False).to_numpy(dtype=bool)
         else:
@@ -1246,7 +1266,7 @@ def run_upset_analysis(
             if int(num.notna().sum()) > 0 and int(num.notna().sum()) == int(ser.notna().sum()):
                 bool_mat[:, j] = (num.fillna(0.0).to_numpy(dtype=np.float64) != 0.0)
             else:
-                s = ser.fillna("").astype(str).str.strip().str.lower()
+                s = ser.astype(object).fillna("").astype(str).str.strip().str.lower()
                 bool_mat[:, j] = ~s.isin(["", "0", "false", "f", "no", "n", "none", "nan", "na"])
 
     # Exact bitmask encoding
