@@ -1325,6 +1325,10 @@ def test_fuzz_all_api_endpoints_zero_http_500s(client: TestClient) -> None:
         ("POST", "/api/project/save", "/api/project/save"),
         ("POST", "/api/project/load", "/api/project/load"),
     ]
+    from backend.bio.router_specs import BIO_ENDPOINT_PATHS
+
+    for _bio_path in sorted(BIO_ENDPOINT_PATHS.values()):
+        json_routes.append(("POST", _bio_path, _bio_path))
 
     bad_raw_bodies = [
         (b"{malformed json", "application/json"),

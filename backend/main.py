@@ -17,6 +17,12 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from backend.bio.common import BioAssayError
+from backend.bio.router_specs import (
+    BIO_ENDPOINT_PATHS,
+    BioAnalysisRequest,
+    dispatch_bio_analysis,
+)
 from backend.codegen import generate_pandas_code, generate_v2_script
 from backend.filters import (
     FilterError,
@@ -40,6 +46,7 @@ from backend.ingest import (
 from backend.models import (
     CodegenRequest,
     CodegenResponse,
+    CodegenV2Request,
     ColumnStatsRequest,
     ColumnStatsResponse,
     ColumnType,
@@ -49,10 +56,12 @@ from backend.models import (
     ExportRequest,
     FilterState,
     ImportPreviewResponse,
+    NotebookExportRequest,
     PlotRequest,
     PlotResponse,
     QueryRequest,
     QueryResponse,
+    ReportExportRequest,
     StepHistoryEntry,
     UploadResponse,
 )
@@ -98,13 +107,6 @@ store: DatasetStore = DatasetStore()
 # ---------------------------------------------------------------------------
 # Request Schemas for v2 Endpoints
 # ---------------------------------------------------------------------------
-
-
-class CodegenV2Request(CodegenRequest):
-    """Backward-compatible codegen request optionally including stats/plot specs."""
-
-    stats_spec: Optional[dict[str, Any]] = None
-    plot_spec: Optional[dict[str, Any]] = None
 
 
 class RenameDatasetRequest(BaseModel):
@@ -208,25 +210,6 @@ class VolcanoHitsRequest(BaseModel):
     params: dict[str, Any] = Field(default_factory=dict)
     direction: Literal["all", "up", "down"] = "all"
     format: ExportFormat = "csv"
-
-
-class NotebookExportRequest(BaseModel):
-    """Export a reproducible nbformat v4.5 Jupyter Notebook (.ipynb)."""
-
-    dataset_id: str
-    filter_state: FilterState = Field(default_factory=FilterState)
-    stats_spec: Optional[dict[str, Any]] = None
-    plot_spec: Optional[dict[str, Any]] = None
-
-
-class ReportExportRequest(BaseModel):
-    """Export a standalone offline HTML5 analysis report."""
-
-    dataset_id: str
-    filter_state: FilterState = Field(default_factory=FilterState)
-    stats_results: list[dict[str, Any]] = Field(default_factory=list)
-    figures: list[dict[str, Any]] = Field(default_factory=list)
-    title: Optional[str] = None
 
 
 class ProjectSaveRequest(BaseModel):
@@ -358,6 +341,7 @@ def _should_use_v1_codegen(stored: StoredDataset, req: CodegenV2Request) -> bool
         and stored.derived_from is None
         and req.stats_spec is None
         and req.plot_spec is None
+        and req.bio_spec is None
     )
 
 
@@ -414,6 +398,10 @@ def create_app(dataset_store: Optional[DatasetStore] = None) -> FastAPI:
 
     @application.exception_handler(ReportError)
     def handle_report_error(_request: Request, exc: ReportError) -> JSONResponse:
+        return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+    @application.exception_handler(BioAssayError)
+    def handle_bio_assay_error(_request: Request, exc: BioAssayError) -> JSONResponse:
         return JSONResponse(status_code=400, content={"detail": str(exc)})
 
     @application.exception_handler(DatasetNotFoundError)
@@ -596,6 +584,7 @@ def create_app(dataset_store: Optional[DatasetStore] = None) -> FastAPI:
                 req.filter_state,
                 stats_spec=req.stats_spec,
                 plot_spec=req.plot_spec,
+                bio_spec=req.bio_spec,
                 store=active_store,
             )
         return CodegenResponse(code=code)
@@ -883,6 +872,36 @@ def create_app(dataset_store: Optional[DatasetStore] = None) -> FastAPI:
         return CodegenResponse(code=code)
 
     # -----------------------------------------------------------------------
+    # Scientific Assays, Survival, Regression, ML & GSEA (v3 /api/bio/*)
+    # -----------------------------------------------------------------------
+
+    def _make_bio_endpoint(analysis_key: str):
+        def _bio_endpoint(req: BioAnalysisRequest) -> Response:
+            df_filtered: Optional[pd.DataFrame] = None
+            if req.dataset_id is not None and req.dataset_id != "":
+                stored = active_store.get(req.dataset_id)
+                df_filtered = _get_filtered_df(stored, req.filter_state)
+            payload = dispatch_bio_analysis(
+                analysis_key,
+                df_filtered,
+                req.params,
+                runtime_mode="local",
+                plot_params=req.plot_params,
+                include_plot=req.include_plot,
+                include_code=req.include_code,
+            )
+            return Response(
+                content=json.dumps(payload, allow_nan=False).encode("utf-8"),
+                media_type="application/json; charset=utf-8",
+            )
+
+        _bio_endpoint.__name__ = f"api_bio_{analysis_key}"
+        return _bio_endpoint
+
+    for _bio_key, _bio_path in BIO_ENDPOINT_PATHS.items():
+        application.post(_bio_path)(_make_bio_endpoint(_bio_key))
+
+    # -----------------------------------------------------------------------
     # Reproducibility & Workspace Project Exports (B35-B37)
     # -----------------------------------------------------------------------
 
@@ -894,6 +913,7 @@ def create_app(dataset_store: Optional[DatasetStore] = None) -> FastAPI:
             req.filter_state,
             stats_spec=req.stats_spec,
             plot_spec=req.plot_spec,
+            bio_spec=req.bio_spec,
             store=active_store,
         )
         safe_name = _sanitize_named_download(stored.filename, "analysis", ".ipynb")

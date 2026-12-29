@@ -20,6 +20,12 @@ from urllib.parse import unquote
 import pandas as pd
 from pydantic import BaseModel, Field, ValidationError
 
+from backend.bio.common import BioAssayError
+from backend.bio.router_specs import (
+    BIO_ENDPOINT_PATHS,
+    BioAnalysisRequest,
+    dispatch_bio_analysis,
+)
 from backend.codegen import generate_pandas_code, generate_v2_script
 from backend.filters import (
     FilterError,
@@ -42,14 +48,17 @@ from backend.ingest import (
 from backend.models import (
     CodegenRequest,
     CodegenResponse,
+    CodegenV2Request,
     ColumnStatsRequest,
     ColumnType,
     DeleteResponse,
     ExportFormat,
     ExportRequest,
     FilterState,
+    NotebookExportRequest,
     PlotRequest,
     QueryRequest,
+    ReportExportRequest,
     StepHistoryEntry,
     UploadResponse,
 )
@@ -88,6 +97,7 @@ SAMPLE_DATA_PATH: Path = REPO_ROOT / "sample_data" / "research_sample.tsv"
 
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _DELIMITED_FORMATS = frozenset({"csv", "tsv", "txt", "delimited"})
+_BIO_PATH_TO_TYPE: dict[str, str] = {path: key for key, path in BIO_ENDPOINT_PATHS.items()}
 
 store: DatasetStore = DatasetStore()
 
@@ -95,11 +105,6 @@ store: DatasetStore = DatasetStore()
 # ---------------------------------------------------------------------------
 # Request schemas (matching backend/main.py 1:1)
 # ---------------------------------------------------------------------------
-
-
-class CodegenV2Request(CodegenRequest):
-    stats_spec: Optional[dict[str, Any]] = None
-    plot_spec: Optional[dict[str, Any]] = None
 
 
 class RenameDatasetRequest(BaseModel):
@@ -177,21 +182,6 @@ class VolcanoHitsRequest(BaseModel):
     params: dict[str, Any] = Field(default_factory=dict)
     direction: Literal["all", "up", "down"] = "all"
     format: ExportFormat = "csv"
-
-
-class NotebookExportRequest(BaseModel):
-    dataset_id: str
-    filter_state: FilterState = Field(default_factory=FilterState)
-    stats_spec: Optional[dict[str, Any]] = None
-    plot_spec: Optional[dict[str, Any]] = None
-
-
-class ReportExportRequest(BaseModel):
-    dataset_id: str
-    filter_state: FilterState = Field(default_factory=FilterState)
-    stats_results: list[dict[str, Any]] = Field(default_factory=list)
-    figures: list[dict[str, Any]] = Field(default_factory=list)
-    title: Optional[str] = None
 
 
 class ProjectSaveRequest(BaseModel):
@@ -311,6 +301,7 @@ def _should_use_v1_codegen(stored: StoredDataset, req: CodegenV2Request) -> bool
         and stored.derived_from is None
         and req.stats_spec is None
         and req.plot_spec is None
+        and req.bio_spec is None
     )
 
 
@@ -546,6 +537,7 @@ def dispatch(
                     req.filter_state,
                     stats_spec=req.stats_spec,
                     plot_spec=req.plot_spec,
+                    bio_spec=req.bio_spec,
                     store=ds_store,
                 )
             return _json_resp(200, CodegenResponse(code=code).model_dump())
@@ -677,6 +669,25 @@ def dispatch(
             )
             return _json_resp(200, CodegenResponse(code=code).model_dump())
 
+        # ---- Scientific Assays, Survival, Regression, ML & GSEA (v3 /api/bio/*) ----
+        if m == "POST" and clean_path in _BIO_PATH_TO_TYPE:
+            analysis_key = _BIO_PATH_TO_TYPE[clean_path]
+            req = BioAnalysisRequest.model_validate(_parse_json_body(body_text))
+            df_filtered_bio: Optional[pd.DataFrame] = None
+            if req.dataset_id is not None and req.dataset_id != "":
+                stored = ds_store.get(req.dataset_id)
+                df_filtered_bio = _get_filtered_df(stored, req.filter_state)
+            payload = dispatch_bio_analysis(
+                analysis_key,
+                df_filtered_bio,
+                req.params,
+                runtime_mode="browser",
+                plot_params=req.plot_params,
+                include_plot=req.include_plot,
+                include_code=req.include_code,
+            )
+            return _json_resp(200, payload)
+
         if m == "POST" and clean_path == "/api/export/notebook":
             req = NotebookExportRequest.model_validate(_parse_json_body(body_text))
             stored = ds_store.get(req.dataset_id)
@@ -685,6 +696,7 @@ def dispatch(
                 req.filter_state,
                 stats_spec=req.stats_spec,
                 plot_spec=req.plot_spec,
+                bio_spec=req.bio_spec,
                 store=ds_store,
             )
             safe_name = _sanitize_named_download(stored.filename, "analysis", ".ipynb")
@@ -870,6 +882,7 @@ def dispatch(
         StatsError,
         PlotError,
         ReportError,
+        BioAssayError,
         ValueError,
     ) as exc:
         return _json_resp(400, {"detail": str(exc)})

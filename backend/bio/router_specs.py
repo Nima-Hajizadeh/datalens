@@ -152,6 +152,61 @@ class BioAnalysisRequest(BaseModel):
 # ---------------------------------------------------------------------------
 
 
+def _p_float(p: Mapping[str, Any], key: str, default: float) -> float:
+    raw = p.get(key)
+    if raw is None or raw == "":
+        return float(default)
+    if isinstance(raw, bool):
+        raise BioAssayError(f"Parameter {key!r} must be numeric, not boolean.")
+    try:
+        return float(raw)
+    except (TypeError, ValueError) as exc:
+        raise BioAssayError(f"Parameter {key!r} must be a finite number; got {raw!r}.") from exc
+
+
+def _p_int(p: Mapping[str, Any], key: str, default: int) -> int:
+    raw = p.get(key)
+    if raw is None or raw == "":
+        return int(default)
+    if isinstance(raw, bool):
+        raise BioAssayError(f"Parameter {key!r} must be an integer, not boolean.")
+    if isinstance(raw, float):
+        if not raw.is_integer():
+            raise BioAssayError(f"Parameter {key!r} must be an integer; got {raw!r}.")
+        return int(raw)
+    try:
+        return int(raw)
+    except (TypeError, ValueError) as exc:
+        raise BioAssayError(f"Parameter {key!r} must be an integer; got {raw!r}.") from exc
+
+
+def _p_str(p: Mapping[str, Any], key: str, default: str = "") -> str:
+    raw = p.get(key)
+    if raw is None:
+        return default
+    if not isinstance(raw, str):
+        raise BioAssayError(f"Parameter {key!r} must be a string; got {type(raw).__name__}.")
+    return raw
+
+
+def _p_opt_str(p: Mapping[str, Any], key: str) -> Optional[str]:
+    raw = p.get(key)
+    if raw is None or raw == "":
+        return None
+    if not isinstance(raw, str):
+        raise BioAssayError(f"Parameter {key!r} must be a string; got {type(raw).__name__}.")
+    return raw
+
+
+def _p_str_list(p: Mapping[str, Any], key: str) -> list[str]:
+    raw = p.get(key)
+    if raw is None:
+        return []
+    if not isinstance(raw, (list, tuple)) or not all(isinstance(item, str) for item in raw):
+        raise BioAssayError(f"Parameter {key!r} must be a list of column/name strings.")
+    return list(raw)
+
+
 def dispatch_bio_analysis(
     analysis_type: str,
     df: Optional[pd.DataFrame],
@@ -177,10 +232,10 @@ def dispatch_bio_analysis(
     if analysis_type == "dose_response":
         res = fit_dose_response(
             _need_df(),
-            dose_col=p.get("dose_col", ""),
-            response_col=p.get("response_col", ""),
-            group_col=p.get("group_col"),
-            model=p.get("model", "4pl"),
+            dose_col=_p_str(p, "dose_col"),
+            response_col=_p_str(p, "response_col"),
+            group_col=_p_opt_str(p, "group_col"),
+            model=_p_str(p, "model", "4pl"),
             dose_is_log10=bool(p.get("dose_is_log10", False)),
             bottom_fixed=p.get("bottom_fixed"),
             top_fixed=p.get("top_fixed"),
@@ -190,27 +245,27 @@ def dispatch_bio_analysis(
     elif analysis_type == "standard_curve":
         res = fit_standard_curve(
             _need_df(),
-            conc_col=p.get("conc_col", ""),
-            signal_col=p.get("signal_col", ""),
-            sample_type_col=p.get("sample_type_col"),
-            standard_label=p.get("standard_label", "standard"),
-            unknown_label=p.get("unknown_label", "unknown"),
-            sample_id_col=p.get("sample_id_col"),
-            dilution_col=p.get("dilution_col"),
-            default_dilution=float(p.get("default_dilution", 1.0)),
-            model=p.get("model", "4pl"),
-            weighting=p.get("weighting", "none"),
-            cv_flag_pct=float(p.get("cv_flag_pct", 20.0)),
+            conc_col=_p_str(p, "conc_col"),
+            signal_col=_p_str(p, "signal_col"),
+            sample_type_col=_p_opt_str(p, "sample_type_col"),
+            standard_label=_p_str(p, "standard_label", "standard"),
+            unknown_label=_p_str(p, "unknown_label", "unknown"),
+            sample_id_col=_p_opt_str(p, "sample_id_col"),
+            dilution_col=_p_opt_str(p, "dilution_col"),
+            default_dilution=_p_float(p, "default_dilution", 1.0),
+            model=_p_str(p, "model", "4pl"),
+            weighting=_p_str(p, "weighting", "none"),
+            cv_flag_pct=_p_float(p, "cv_flag_pct", 20.0),
         )
         if include_plot:
             plot_obj = build_standard_curve_plot(res, pp)
     elif analysis_type == "enzyme_kinetics":
         res = fit_enzyme_kinetics(
             _need_df(),
-            substrate_col=p.get("substrate_col", ""),
-            velocity_col=p.get("velocity_col", ""),
-            group_col=p.get("group_col"),
-            model=p.get("model", "michaelis_menten"),
+            substrate_col=_p_str(p, "substrate_col"),
+            velocity_col=_p_str(p, "velocity_col"),
+            group_col=_p_opt_str(p, "group_col"),
+            model=_p_str(p, "model", "michaelis_menten"),
             enzyme_conc=p.get("enzyme_conc"),
         )
         if include_plot:
@@ -218,115 +273,115 @@ def dispatch_bio_analysis(
     elif analysis_type == "growth_curve":
         res = fit_growth_curve(
             _need_df(),
-            time_col=p.get("time_col", ""),
-            value_col=p.get("value_col", ""),
-            group_col=p.get("group_col"),
-            model=p.get("model", "gompertz"),
-            y_scale=p.get("y_scale", "ln"),
+            time_col=_p_str(p, "time_col"),
+            value_col=_p_str(p, "value_col"),
+            group_col=_p_opt_str(p, "group_col"),
+            model=_p_str(p, "model", "gompertz"),
+            y_scale=_p_str(p, "y_scale", "ln"),
         )
         if include_plot:
             plot_obj = build_growth_curve_plot(res, pp)
     elif analysis_type == "qpcr":
         res = run_qpcr_ddct(
             _need_df(),
-            sample_col=p.get("sample_col", ""),
-            group_col=p.get("group_col", ""),
-            gene_col=p.get("gene_col", ""),
-            ct_col=p.get("ct_col", ""),
-            reference_genes=p.get("reference_genes") or [],
-            calibrator_group=p.get("calibrator_group", ""),
-            method=p.get("method", "livak"),
+            sample_col=_p_str(p, "sample_col"),
+            group_col=_p_str(p, "group_col"),
+            gene_col=_p_str(p, "gene_col"),
+            ct_col=_p_str(p, "ct_col"),
+            reference_genes=_p_str_list(p, "reference_genes"),
+            calibrator_group=_p_str(p, "calibrator_group"),
+            method=_p_str(p, "method", "livak"),
             efficiencies=p.get("efficiencies"),
-            replicate_sd_threshold=float(p.get("replicate_sd_threshold", 0.5)),
-            ct_max=float(p.get("ct_max", 40.0)),
+            replicate_sd_threshold=_p_float(p, "replicate_sd_threshold", 0.5),
+            ct_max=_p_float(p, "ct_max", 40.0),
         )
         if include_plot:
             plot_obj = build_qpcr_plot(res, pp)
     elif analysis_type == "plate":
         res = analyze_plate(
             _need_df(),
-            well_col=p.get("well_col"),
-            value_col=p.get("value_col"),
+            well_col=_p_opt_str(p, "well_col"),
+            value_col=_p_opt_str(p, "value_col"),
             plate_format=p.get("plate_format"),
             layout=p.get("layout"),
-            role_col=p.get("role_col"),
-            group_col=p.get("group_col"),
-            sample_id_col=p.get("sample_id_col"),
-            blank_method=p.get("blank_method", "mean"),
-            cv_flag_pct=float(p.get("cv_flag_pct", 20.0)),
+            role_col=_p_opt_str(p, "role_col"),
+            group_col=_p_opt_str(p, "group_col"),
+            sample_id_col=_p_opt_str(p, "sample_id_col"),
+            blank_method=_p_str(p, "blank_method", "mean"),
+            cv_flag_pct=_p_float(p, "cv_flag_pct", 20.0),
         )
         if include_plot:
             plot_obj = build_plate_heatmap_plot(res, pp)
     elif analysis_type == "kaplan_meier":
         res = run_kaplan_meier(
             _need_df(),
-            time_col=p.get("time_col", ""),
-            event_col=p.get("event_col", ""),
-            group_col=p.get("group_col"),
+            time_col=_p_str(p, "time_col"),
+            event_col=_p_str(p, "event_col"),
+            group_col=_p_opt_str(p, "group_col"),
             event_value=p.get("event_value"),
-            alpha=float(p.get("alpha", 0.05)),
-            n_at_risk_ticks=int(p.get("n_at_risk_ticks", 6)),
-            log_rank_method=p.get("log_rank_method", "mantel_cox"),
+            alpha=_p_float(p, "alpha", 0.05),
+            n_at_risk_ticks=_p_int(p, "n_at_risk_ticks", 6),
+            log_rank_method=_p_str(p, "log_rank_method", "mantel_cox"),
         )
         if include_plot:
             plot_obj = build_kaplan_meier_plot(res, pp)
     elif analysis_type == "log_rank":
         res = run_log_rank(
             _need_df(),
-            time_col=p.get("time_col", ""),
-            event_col=p.get("event_col", ""),
-            group_col=p.get("group_col", ""),
+            time_col=_p_str(p, "time_col"),
+            event_col=_p_str(p, "event_col"),
+            group_col=_p_str(p, "group_col"),
             event_value=p.get("event_value"),
-            weight_type=p.get("weight_type", "mantel_cox"),
+            weight_type=_p_str(p, "weight_type", "mantel_cox"),
         )
     elif analysis_type == "cox_ph":
         res = run_cox_ph(
             _need_df(),
-            time_col=p.get("time_col", ""),
-            event_col=p.get("event_col", ""),
-            covariate_cols=p.get("covariate_cols") or [],
+            time_col=_p_str(p, "time_col"),
+            event_col=_p_str(p, "event_col"),
+            covariate_cols=_p_str_list(p, "covariate_cols"),
             event_value=p.get("event_value"),
-            ties=p.get("ties", "efron"),
-            alpha=float(p.get("alpha", 0.05)),
+            ties=_p_str(p, "ties", "efron"),
+            alpha=_p_float(p, "alpha", 0.05),
         )
     elif analysis_type == "ols_regression":
         res = run_ols_regression(
             _need_df(),
-            target_col=p.get("target_col", ""),
-            feature_cols=p.get("feature_cols") or [],
+            target_col=_p_str(p, "target_col"),
+            feature_cols=_p_str_list(p, "feature_cols"),
             include_intercept=bool(p.get("include_intercept", True)),
-            alpha=float(p.get("alpha", 0.05)),
+            alpha=_p_float(p, "alpha", 0.05),
         )
         if include_plot:
             plot_obj = build_regression_diagnostics_plot(res, pp)
     elif analysis_type == "logistic_regression":
         res = run_logistic_regression(
             _need_df(),
-            target_col=p.get("target_col", ""),
-            feature_cols=p.get("feature_cols") or [],
+            target_col=_p_str(p, "target_col"),
+            feature_cols=_p_str_list(p, "feature_cols"),
             positive_class=p.get("positive_class"),
-            threshold=float(p.get("threshold", 0.5)),
-            alpha=float(p.get("alpha", 0.05)),
+            threshold=_p_float(p, "threshold", 0.5),
+            alpha=_p_float(p, "alpha", 0.05),
         )
     elif analysis_type == "roc_auc":
         res = run_roc_auc(
             _need_df(),
-            label_col=p.get("label_col", ""),
-            score_cols=p.get("score_cols") or [],
+            label_col=_p_str(p, "label_col"),
+            score_cols=_p_str_list(p, "score_cols"),
             positive_class=p.get("positive_class"),
-            alpha=float(p.get("alpha", 0.05)),
+            alpha=_p_float(p, "alpha", 0.05),
         )
         if include_plot:
             plot_obj = build_roc_curve_plot(res, pp)
     elif analysis_type == "kmeans":
         res = run_kmeans(
             _need_df(),
-            feature_cols=p.get("feature_cols") or [],
-            k=int(p.get("k", 3)),
+            feature_cols=_p_str_list(p, "feature_cols"),
+            k=_p_int(p, "k", 3),
             k_max=p.get("k_max"),
             standardize=bool(p.get("standardize", True)),
-            n_init=int(p.get("n_init", 10)),
-            seed=int(p.get("seed", RANDOM_SEED)),
+            n_init=_p_int(p, "n_init", 10),
+            seed=_p_int(p, "seed", RANDOM_SEED),
             compute_silhouette=bool(p.get("compute_silhouette", True)),
             runtime_mode=mode,
         )
@@ -336,17 +391,17 @@ def dispatch_bio_analysis(
         d_active = _need_df()
         res = run_tsne(
             d_active,
-            feature_cols=p.get("feature_cols") or [],
-            perplexity=float(p.get("perplexity", 30.0)),
-            n_iter=int(p.get("n_iter", 500)),
-            learning_rate=float(p.get("learning_rate", 200.0)),
+            feature_cols=_p_str_list(p, "feature_cols"),
+            perplexity=_p_float(p, "perplexity", 30.0),
+            n_iter=_p_int(p, "n_iter", 500),
+            learning_rate=_p_float(p, "learning_rate", 200.0),
             standardize=bool(p.get("standardize", True)),
-            init=p.get("init", "pca"),
-            seed=int(p.get("seed", RANDOM_SEED)),
+            init=_p_str(p, "init", "pca"),
+            seed=_p_int(p, "seed", RANDOM_SEED),
             runtime_mode=mode,
         )
         if include_plot:
-            color_col = p.get("color_col")
+            color_col = _p_opt_str(p, "color_col")
             color_vals = None
             if color_col and color_col in d_active.columns:
                 idx_list = res["row_indices"]
@@ -354,15 +409,22 @@ def dispatch_bio_analysis(
             plot_obj = build_tsne_plot(res, pp, color_values=color_vals)
     elif analysis_type == "gsea_ora":
         gene_list = p.get("gene_list")
+        if gene_list is not None and not isinstance(gene_list, (list, tuple)):
+            raise BioAssayError("Parameter 'gene_list' must be a list of gene strings.")
         bg_genes = p.get("background_genes")
-        if gene_list is None and df is not None and p.get("gene_col"):
-            gene_list = df[p["gene_col"]].dropna().astype(str).tolist()
+        if bg_genes is not None and not isinstance(bg_genes, (list, tuple)):
+            raise BioAssayError("Parameter 'background_genes' must be a list of gene strings.")
+        gene_col_opt = _p_opt_str(p, "gene_col")
+        if gene_list is None and df is not None and gene_col_opt:
+            if gene_col_opt not in df.columns:
+                raise BioAssayError(f"Column {gene_col_opt!r} was not found in the active dataset.")
+            gene_list = df[gene_col_opt].dropna().astype(str).tolist()
         res = run_ora(
             gene_list=gene_list or [],
-            gmt_text=p.get("gmt_text", ""),
+            gmt_text=_p_str(p, "gmt_text"),
             background_genes=bg_genes,
-            min_set_size=int(p.get("min_set_size", 5)),
-            max_set_size=int(p.get("max_set_size", 500)),
+            min_set_size=_p_int(p, "min_set_size", 5),
+            max_set_size=_p_int(p, "max_set_size", 500),
             uppercase=bool(p.get("uppercase", True)),
         )
         if include_plot:
@@ -370,14 +432,14 @@ def dispatch_bio_analysis(
     elif analysis_type == "gsea_preranked":
         res = run_preranked_gsea(
             _need_df(),
-            gene_col=p.get("gene_col", ""),
-            score_col=p.get("score_col", ""),
-            gmt_text=p.get("gmt_text", ""),
-            weight_p=float(p.get("weight_p", 1.0)),
-            n_perm=int(p.get("n_perm", 1000)),
-            min_set_size=int(p.get("min_set_size", 5)),
-            max_set_size=int(p.get("max_set_size", 500)),
-            seed=int(p.get("seed", RANDOM_SEED)),
+            gene_col=_p_str(p, "gene_col"),
+            score_col=_p_str(p, "score_col"),
+            gmt_text=_p_str(p, "gmt_text"),
+            weight_p=_p_float(p, "weight_p", 1.0),
+            n_perm=_p_int(p, "n_perm", 1000),
+            min_set_size=_p_int(p, "min_set_size", 5),
+            max_set_size=_p_int(p, "max_set_size", 500),
+            seed=_p_int(p, "seed", RANDOM_SEED),
             uppercase=bool(p.get("uppercase", True)),
             runtime_mode=mode,
         )
@@ -386,117 +448,117 @@ def dispatch_bio_analysis(
     elif analysis_type == "drug_synergy":
         res = run_drug_synergy(
             _need_df(),
-            conc_a_col=p.get("conc_a_col", ""),
-            conc_b_col=p.get("conc_b_col", ""),
-            response_col=p.get("response_col", ""),
-            response_type=p.get("response_type", "inhibition"),
-            response_scale=p.get("response_scale", "percent"),
+            conc_a_col=_p_str(p, "conc_a_col"),
+            conc_b_col=_p_str(p, "conc_b_col"),
+            response_col=_p_str(p, "response_col"),
+            response_type=_p_str(p, "response_type", "inhibition"),
+            response_scale=_p_str(p, "response_scale", "percent"),
         )
         if include_plot:
             plot_obj = build_synergy_plot(res, pp)
     elif analysis_type == "nested_test":
         res = run_nested_test(
             _need_df(),
-            value_col=p.get("value_col", ""),
-            group_col=p.get("group_col", ""),
-            replicate_col=p.get("replicate_col", ""),
-            alpha=float(p.get("alpha", 0.05)),
+            value_col=_p_str(p, "value_col"),
+            group_col=_p_str(p, "group_col"),
+            replicate_col=_p_str(p, "replicate_col"),
+            alpha=_p_float(p, "alpha", 0.05),
         )
         if include_plot:
             plot_obj = build_superplot_figure(res, pp)
     elif analysis_type == "two_way_anova":
         res = run_two_way_anova(
             _need_df(),
-            value_col=p.get("value_col", ""),
-            factor_a_col=p.get("factor_a_col", ""),
-            factor_b_col=p.get("factor_b_col", ""),
-            anova_type=int(p.get("anova_type", 2)),
-            posthoc=p.get("posthoc", "sidak"),
-            control_group=p.get("control_group"),
+            value_col=_p_str(p, "value_col"),
+            factor_a_col=_p_str(p, "factor_a_col"),
+            factor_b_col=_p_str(p, "factor_b_col"),
+            anova_type=_p_int(p, "anova_type", 2),
+            posthoc=_p_str(p, "posthoc", "sidak"),
+            control_group=_p_opt_str(p, "control_group"),
         )
     elif analysis_type == "rm_mixed_anova":
         res = run_rm_mixed_anova(
             _need_df(),
-            value_col=p.get("value_col", ""),
-            subject_col=p.get("subject_col", ""),
-            within_col=p.get("within_col", ""),
+            value_col=_p_str(p, "value_col"),
+            subject_col=_p_str(p, "subject_col"),
+            within_col=_p_str(p, "within_col"),
         )
     elif analysis_type == "bland_altman":
         res = run_bland_altman(
             _need_df(),
-            method_a_col=p.get("method_a_col", ""),
-            method_b_col=p.get("method_b_col", ""),
-            difference_mode=p.get("difference_mode", "absolute"),
-            alpha=float(p.get("alpha", 0.05)),
+            method_a_col=_p_str(p, "method_a_col"),
+            method_b_col=_p_str(p, "method_b_col"),
+            difference_mode=_p_str(p, "difference_mode", "absolute"),
+            alpha=_p_float(p, "alpha", 0.05),
         )
         if include_plot:
             plot_obj = build_bland_altman_plot(res, pp)
     elif analysis_type == "deming_regression":
         res = run_deming_regression(
             _need_df(),
-            x_col=p.get("x_col", ""),
-            y_col=p.get("y_col", ""),
-            error_ratio=float(p.get("error_ratio", 1.0)),
-            alpha=float(p.get("alpha", 0.05)),
+            x_col=_p_str(p, "x_col"),
+            y_col=_p_str(p, "y_col"),
+            error_ratio=_p_float(p, "error_ratio", 1.0),
+            alpha=_p_float(p, "alpha", 0.05),
         )
     elif analysis_type == "outlier_detection":
         res = run_outlier_detection(
             _need_df(),
-            value_col=p.get("value_col", ""),
-            method=p.get("method", "rout"),
-            alpha=float(p.get("alpha", 0.05)),
-            q_fdr=float(p.get("q_fdr", 0.01)),
+            value_col=_p_str(p, "value_col"),
+            method=_p_str(p, "method", "rout"),
+            alpha=_p_float(p, "alpha", 0.05),
+            q_fdr=_p_float(p, "q_fdr", 0.01),
             max_outliers=p.get("max_outliers"),
-            x_col=p.get("x_col"),
+            x_col=_p_opt_str(p, "x_col"),
         )
     elif analysis_type == "power_analysis":
         res = run_power_analysis(
-            test_type=p.get("test_type", "two_sample_t"),
-            solve_for=p.get("solve_for", "sample_size"),
+            test_type=_p_str(p, "test_type", "two_sample_t"),
+            solve_for=_p_str(p, "solve_for", "sample_size"),
             effect_size=p.get("effect_size"),
-            alpha=float(p.get("alpha", 0.05)),
+            alpha=_p_float(p, "alpha", 0.05),
             power=p.get("power", 0.80),
             n_per_group=p.get("n_per_group"),
-            k_groups=int(p.get("k_groups", 3)),
-            ratio=float(p.get("ratio", 1.0)),
-            alternative=p.get("alternative", "two-sided"),
+            k_groups=_p_int(p, "k_groups", 3),
+            ratio=_p_float(p, "ratio", 1.0),
+            alternative=_p_str(p, "alternative", "two-sided"),
             p1=p.get("p1"),
             p2=p.get("p2"),
             pilot_df=df,
-            pilot_value_col=p.get("pilot_value_col"),
-            pilot_group_col=p.get("pilot_group_col"),
+            pilot_value_col=_p_opt_str(p, "pilot_value_col"),
+            pilot_group_col=_p_opt_str(p, "pilot_group_col"),
         )
         if include_plot:
             plot_obj = build_power_curve_plot(res, pp)
     elif analysis_type == "upset":
         res = run_upset_analysis(
             _need_df(),
-            set_cols=p.get("set_cols") or [],
-            max_intersections=int(p.get("max_intersections", 30)),
+            set_cols=_p_str_list(p, "set_cols"),
+            max_intersections=_p_int(p, "max_intersections", 30),
         )
         if include_plot:
             plot_obj = build_upset_plot(res, pp)
     elif analysis_type == "cytometry_gate":
         res = run_cytometry_gate(
             _need_df(),
-            x_col=p.get("x_col", ""),
-            y_col=p.get("y_col", ""),
-            transform=p.get("transform", "arcsinh"),
-            cofactor=float(p.get("cofactor", 5.0)),
-            gate_type=p.get("gate_type", "rect"),
+            x_col=_p_str(p, "x_col"),
+            y_col=_p_str(p, "y_col"),
+            transform=_p_str(p, "transform", "arcsinh"),
+            cofactor=_p_float(p, "cofactor", 5.0),
+            gate_type=_p_str(p, "gate_type", "rect"),
             rect_bounds=p.get("rect_bounds"),
             polygon_vertices=p.get("polygon_vertices"),
-            grid_bins=int(p.get("grid_bins", 40)),
+            grid_bins=_p_int(p, "grid_bins", 40),
         )
         if include_plot:
             plot_obj = build_cytometry_plot(res, pp)
     elif analysis_type == "marker_selection":
         res = run_marker_selection(
             _need_df(),
-            group_col=p.get("group_col", ""),
-            group_a=p.get("group_a", ""),
-            group_b=p.get("group_b", ""),
-            feature_cols=p.get("feature_cols") or [],
+            group_col=_p_str(p, "group_col"),
+            group_a=_p_str(p, "group_a"),
+            group_b=_p_str(p, "group_b"),
+            feature_cols=_p_str_list(p, "feature_cols"),
         )
     else:
         raise BioAssayError(f"Unsupported scientific analysis type {analysis_type!r}.")

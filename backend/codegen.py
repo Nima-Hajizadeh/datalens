@@ -1002,6 +1002,7 @@ def build_v2_pipeline_sections(
     *,
     stats_spec: Optional[Mapping[str, Any]] = None,
     plot_spec: Optional[Mapping[str, Any]] = None,
+    bio_spec: Optional[Mapping[str, Any]] = None,
     store: Optional[DatasetStore] = None,
 ) -> list[dict[str, str]]:
     """Build ordered reproducible pipeline sections shared by .py script and .ipynb export."""
@@ -1084,6 +1085,18 @@ def build_v2_pipeline_sections(
             raise ValueError("plot_spec must be a mapping containing 'chart_type' and 'params'.")
         plot_code = _render_plot_snippet(plot_spec)
 
+    # 6. Optional v3 Scientific Analysis snippet (bio / survival / regression / ML / GSEA)
+    bio_code: Optional[str] = None
+    if bio_spec is not None:
+        if not isinstance(bio_spec, Mapping) or "analysis_type" not in bio_spec:
+            raise ValueError("bio_spec must be a mapping containing 'analysis_type' and 'params'.")
+        from backend.bio.router_specs import generate_bio_python_snippet
+
+        bio_code = generate_bio_python_snippet(
+            str(bio_spec["analysis_type"]),
+            bio_spec.get("params") or {},
+        )
+
     # Build Setup & Imports section last so we know exact helper/import requirements
     setup_lines: list[str] = [
         f"# Reproducible DataLens v2 analysis script for {stored.filename!r}",
@@ -1165,6 +1178,18 @@ def build_v2_pipeline_sections(
             }
         )
 
+    if bio_code is not None:
+        sec_num = len(sections) + 1
+        analysis_name = str(bio_spec["analysis_type"])  # type: ignore[index]
+        sections.append(
+            {
+                "id": "bio",
+                "title": "Scientific Analysis",
+                "markdown": f"## {sec_num}. Scientific Analysis (`{analysis_name}`)\nReproduce standalone scientific analysis on `df_filtered`.",
+                "code": bio_code,
+            }
+        )
+
     return sections
 
 
@@ -1173,14 +1198,16 @@ def generate_v2_script(
     filter_state: FilterState,
     stats_spec: Optional[Mapping[str, Any]] = None,
     plot_spec: Optional[Mapping[str, Any]] = None,
+    bio_spec: Optional[Mapping[str, Any]] = None,
     store: Optional[DatasetStore] = None,
 ) -> str:
-    """Generate a complete standalone v2 Python script covering load, transforms, filters, stats & plots."""
+    """Generate a complete standalone Python script covering load, transforms, filters, stats, plots & v3 bio analyses."""
     sections = build_v2_pipeline_sections(
         stored,
         filter_state,
         stats_spec=stats_spec,
         plot_spec=plot_spec,
+        bio_spec=bio_spec,
         store=store,
     )
     return "\n\n".join(section["code"].rstrip("\n") for section in sections) + "\n"

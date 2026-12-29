@@ -256,6 +256,35 @@ class CodegenRequest(BaseModel):
     filter_state: FilterState = Field(default_factory=FilterState)
 
 
+class CodegenV2Request(CodegenRequest):
+    """Backward-compatible codegen request optionally including stats, plot, or v3 bio specs."""
+
+    stats_spec: Optional[dict[str, Any]] = None
+    plot_spec: Optional[dict[str, Any]] = None
+    bio_spec: Optional[dict[str, Any]] = None
+
+
+class NotebookExportRequest(BaseModel):
+    """Export a reproducible nbformat v4.5 Jupyter Notebook (.ipynb)."""
+
+    dataset_id: str
+    filter_state: FilterState = Field(default_factory=FilterState)
+    stats_spec: Optional[dict[str, Any]] = None
+    plot_spec: Optional[dict[str, Any]] = None
+    bio_spec: Optional[dict[str, Any]] = None
+
+
+class ReportExportRequest(BaseModel):
+    """Export a standalone offline HTML5 analysis report."""
+
+    dataset_id: str
+    filter_state: FilterState = Field(default_factory=FilterState)
+    stats_results: list[dict[str, Any]] = Field(default_factory=list)
+    figures: list[dict[str, Any]] = Field(default_factory=list)
+    title: Optional[str] = None
+    bio_spec: Optional[dict[str, Any]] = None
+
+
 class CodegenResponse(BaseModel):
     """Generated Python script reproducing the active filter state."""
 

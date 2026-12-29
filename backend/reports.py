@@ -108,6 +108,7 @@ def build_jupyter_notebook(
     filter_state: FilterState,
     stats_spec: Optional[Mapping[str, Any]] = None,
     plot_spec: Optional[Mapping[str, Any]] = None,
+    bio_spec: Optional[Mapping[str, Any]] = None,
     store: Optional[DatasetStore] = None,
 ) -> dict[str, Any]:
     """Build a valid nbformat v4.5 Jupyter Notebook dict reproducing the active pipeline."""
@@ -116,6 +117,7 @@ def build_jupyter_notebook(
         filter_state,
         stats_spec=stats_spec,
         plot_spec=plot_spec,
+        bio_spec=bio_spec,
         store=store,
     )
 
