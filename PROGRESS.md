@@ -1,4 +1,17 @@
-# DataLens v2 Progress Log
+# DataLens Progress Log
+
+## DataLens v3 Status — Phase 0 Complete (Wave 1 Parallel Build Active)
+- **Baseline Anchors**: Annotated tags `v1` (`9898fa5`, 164 tests) and `v2` (`1be6a47`, 421 tests) preserved permanently.
+- **Frozen Scope**: [`BACKLOG_V3.md`](BACKLOG_V3.md) (**49 frozen items**, `V3-01`–`V3-49`, including 9 mandatory scientific features, 6 mandatory workflow features, 12 curated web-researched features, 8 Phase 1 minimal-UI items, 7 Phase 3 performance targets, and 4 Phase 4 QA/deploy items). Remaining 5 v4 candidates recorded in [`IDEAS.md`](IDEAS.md).
+- **Phase 0 Completed (`3 / 3` Done — Independently QA-Approved)**:
+  - **`V3-01` Structural Prep (`4d52a88`)**: Deleted unused `frontend/app.js`, split `backend/plots.py` → `backend/plots/` (7 submodules, 121/121 symbols re-exported) and `backend/stats.py` → `backend/stats/` (8 submodules, 92/92 symbols re-exported), and updated `scripts/build_pages.py` + `frontend/js/pyodide_worker.js` for recursive `backend/**/*.py` bundling/mounting. Independently verified `421 / 421` passing (`396` backend `-W error` clean + `25` Chrome E2E, `0` defects).
+  - **`V3-02` Honest 7-Target Chrome Benchmark & Baseline (`scripts/benchmark.py`, [`PERF.md`](PERF.md))**: Measured clean pre-v3 baseline on `c9eadc0` across all 7 targets (T1 `7,481.3 ms`, T2 `160.1 ms`, T3 `925.9 ms`, T4 `64.2 ms`, T5 `51,310` DOM nodes, T6 `1,250.0 ms` @ 4× CPU, T7 `4` requests) and independently audited honest.
+  - **`V3-03` Online Architecture Decision ([`PERF.md`](PERF.md))**: Adopted **Zero-Dependency JS DataEngine Web Worker + Lazy Pyodide** (`60.3 KB` raw vs `~32–36 MB` DuckDB-Wasm; `144.9 ms` cached reload = **51.6× faster**; `7 / 7` bit-for-bit parity suites vs `backend/ingest.py` + `backend/filters.py` + seamless lazy-Pyodide handoff verified in Chrome).
+- **Active Wave 1 Parallel Worktrees**: `v3/design-ui` (Phase 1 Minimal Design), `v3/sci-eng` (Phase 2A + 2C Scientific Backend), `v3/data-eng` (Phase 2B + 2C Workflows Backend), `v3/perf-arch` (Production JS DataEngine + Parity Tests).
+
+---
+
+# DataLens v2 Progress Log (Complete Archive)
 
 ## Current Status
 - **Status**: **COMPLETE (All Definition of Done criteria verified)**

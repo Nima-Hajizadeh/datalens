@@ -1,6 +1,6 @@
 # DataLens v3 — Frozen Product Backlog
 
-- **Status:** **FROZEN (Wave 0 Governance Freeze)** — `1 / 49` Done (`V3-01` landed at `4d52a88`), `48 / 49` Planned
+- **Status:** **FROZEN (Wave 0 Governance Freeze)** — `3 / 49` Done (Phase 0 complete: `V3-01`–`V3-03`), `46 / 49` Planned
 - **Baseline Anchors:**
   - DataLens v1: annotated git tag `v1` (`9898fa5`, 164 tests)
   - DataLens v2: annotated git tag `v2` (`1be6a47`, 421 tests: 396 backend `-W error` clean + 25 Playwright Chrome E2E)
@@ -32,14 +32,14 @@ Every item in `V3-01`–`V3-49` MUST uphold these standing invariants across eve
 
 | Section | Item Range | Total | Mandatory / Core | Curated Web-Researched | P0 | P1 | Status |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Phase 0 — Structural Prep, Baseline & Online Architecture** | `V3-01`–`V3-03` | 3 | 3 | 0 | 3 | 0 | `1 / 3 Done` |
+| **Phase 0 — Structural Prep, Baseline & Online Architecture** | `V3-01`–`V3-03` | 3 | 3 | 0 | 3 | 0 | **`3 / 3 Done`** |
 | **Phase 1 — Minimal, Friendly Design & Accessible Workspace** | `V3-04`–`V3-11` | 8 | 8 | 0 | 8 | 0 | `0 / 8 Done` |
 | **Phase 2A — Mandatory Scientific Features** | `V3-12`–`V3-20` | 9 | 9 | 0 | 9 | 0 | `0 / 9 Done` |
 | **Phase 2B — Mandatory Data & Workflow Features** | `V3-21`–`V3-26` | 6 | 6 | 0 | 6 | 0 | `0 / 6 Done` |
 | **Phase 2C — Curated Web-Researched Features (12 Items)** | `V3-27`–`V3-38` | 12 | 0 | 12 (`7` Sci + `5` WF) | 0 | 12 | `0 / 12 Done` |
 | **Phase 3 — 7 Performance Targets & `PERF.md`** | `V3-39`–`V3-45` | 7 | 7 | 0 | 7 | 0 | `0 / 7 Done` |
 | **Phase 4 — Adversarial QA, Dual-Runtime Parity & Deploy** | `V3-46`–`V3-49` | 4 | 4 | 0 | 4 | 0 | `0 / 4 Done` |
-| **Total** | **`V3-01`–`V3-49`** | **49** | **37** | **12** | **37** | **12** | **`1 / 49 Done`** |
+| **Total** | **`V3-01`–`V3-49`** | **49** | **37** | **12** | **37** | **12** | **`3 / 49 Done`** |
 
 ---
 
@@ -48,8 +48,8 @@ Every item in `V3-01`–`V3-49` MUST uphold these standing invariants across eve
 | ID | Title | Runtime | Acceptance Criteria & Verification | Priority | Status | Evidence |
 | :--- | :--- | :---: | :--- | :---: | :---: | :--- |
 | **V3-01** | **Pre-Parallel Package Split, `v2` Tag, `app.js` Removal & Recursive Pyodide Bundling** | Online + Local | 1. Annotated git tag `v2` anchored at `1be6a47`.<br>2. Audited and deleted unused legacy `frontend/app.js` (0 runtime/test refs).<br>3. Split `backend/plots.py` into `backend/plots/` (`presets`, `common`, `core`, `de`, `distributions`, `multivariate`, `__init__` re-exporting all 121 symbols) and `backend/stats.py` into `backend/stats/` (`common`, `assumptions`, `two_group`, `multi_group`, `contingency`, `correlation`, `reporting`, `__init__` re-exporting all 92 symbols incl. `_BOOTSTRAP_EXACT_MATRIX_N_LIMIT` monkeypatch hook).<br>4. Updated `scripts/build_pages.py` and `frontend/js/pyodide_worker.js` to recursively bundle/mount `backend/**/*.py` (excluding `backend/main.py`) with `importlib.invalidate_caches()`.<br>5. Full 421-test suite green (396 `-W error` + 25 Playwright E2E). | P0 | **Done** | Commit `4d52a88`; `396 passed` (`-W error`), `25 passed` E2E; isolated `/datalens/` mount + `jsc` verified |
-| **V3-02** | **Honest 7-Target Chrome Benchmark Harness (`scripts/benchmark.py`) & Clean Pre-v3 Baseline** | Online + Local | 1. Reproducible `scripts/benchmark.py` runs real headless Chrome (`channel="chrome"`) against ephemeral `uvicorn` (Local) and built `_site/` with persistent HTTP cache (Online), asserting 0 external network requests and exact Pandas filtered row counts.<br>2. Measures all 7 targets (`>= 3` trials, median/min/max + JSON + markdown table): online cached reload to sample table, local 200k upload-to-table, 200k uncached filter/sort/search post-debounce, return to cached view, 500-col DOM node count (load + V/H scroll), 500-col longest freeze under real CDP `Emulation.setCPUThrottlingRate(4)` (`longtask` + max `rAF` gap), and exact network request count per filter change with panels closed.<br>3. Independently audited by `@qa-v3` against the `#73` Benchmark Honesty Checklist. | P0 | Planned | — |
-| **V3-03** | **Online Fast-Table/Filter/Sort Architecture Prototype & Python Semantic Parity** | Online | 1. Prototype and compare zero-dependency JS DataEngine Web Worker vs DuckDB-Wasm (offline bundle size, cold/cached startup latency, memory) with lazy Pyodide initialization ONLY when stats/charts/transforms/Excel/Parquet/bio-assays are invoked.<br>2. Automated cross-runtime parity script verifies **exact** equivalence with `backend/ingest.py` + `backend/filters.py` (9 exact missing tokens, leading-zero & 16+-digit IDs as `text`, categorical `<= 50` unique, stable `mergesort` missing-last, case-insensitive literal contains/regex, nested AND/OR groups, global search, column stats, pagination/virtual scroll) across sample + adversarial edge cases. | P0 | Planned | — |
+| **V3-02** | **Honest 7-Target Chrome Benchmark Harness (`scripts/benchmark.py`) & Clean Pre-v3 Baseline** | Online + Local | 1. Reproducible `scripts/benchmark.py` runs real headless Chrome (`channel="chrome"`) against ephemeral `uvicorn` (Local) and built `_site/` with persistent HTTP cache (Online), asserting 0 external network requests and exact Pandas filtered row counts.<br>2. Measures all 7 targets (`>= 3` trials, median/min/max + JSON + markdown table): online cached reload to sample table, local 200k upload-to-table, 200k uncached filter/sort/search post-debounce, return to cached view, 500-col DOM node count (load + V/H scroll), 500-col longest freeze under real CDP `Emulation.setCPUThrottlingRate(4)` (`longtask` + max `rAF` gap), and exact network request count per filter change with panels closed.<br>3. Independently audited by `@qa-v3` against the `#73` Benchmark Honesty Checklist. | P0 | **Done** | `scripts/benchmark.py` + `PERF.md` baseline (`c9eadc0`: T1 `7,481.3 ms`, T2 `160.1 ms`, T3 `925.9 ms`, T4 `64.2 ms`, T5 `51,310`, T6 `1,250.0 ms`, T7 `4`); QA-approved (`#87`–`#89`) |
+| **V3-03** | **Online Fast-Table/Filter/Sort Architecture Prototype & Python Semantic Parity** | Online | 1. Prototype and compare zero-dependency JS DataEngine Web Worker vs DuckDB-Wasm (offline bundle size, cold/cached startup latency, memory) with lazy Pyodide initialization ONLY when stats/charts/transforms/Excel/Parquet/bio-assays are invoked.<br>2. Automated cross-runtime parity script verifies **exact** equivalence with `backend/ingest.py` + `backend/filters.py` (9 exact missing tokens, leading-zero & 16+-digit IDs as `text`, categorical `<= 50` unique, stable `mergesort` missing-last, case-insensitive literal contains/regex, nested AND/OR groups, global search, column stats, pagination/virtual scroll) across sample + adversarial edge cases. | P0 | **Done** | Adopted Zero-Dep JS DataEngine Web Worker + Lazy Pyodide (`60.3 KB` raw vs `~32–36 MB` DuckDB-Wasm; `144.9 ms` cached reload = 51.6× faster; `7/7` bit-for-bit parity suites in Chrome + verified lazy-Pyodide handoff; `PERF.md`, `#86`, `#89`) |
 
 ---
 
