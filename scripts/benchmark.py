@@ -245,6 +245,10 @@ class _LocalUvicornServer:
             except subprocess.TimeoutExpired:
                 self._proc.kill()
                 self._proc.wait(timeout=5.0)
+            if self._proc.stdout is not None:
+                self._proc.stdout.close()
+            if self._proc.stderr is not None:
+                self._proc.stderr.close()
             self._proc = None
 
 
@@ -423,23 +427,51 @@ def _install_query_fetch_hook(page: Page) -> None:
 
 
 def _ensure_filter_panel_open(page: Page) -> None:
-    """Ensure filter controls (#btn-add-filter) are visible in both v2 and v3 layouts."""
-    if page.locator("#btn-add-filter").is_visible():
+    """Ensure filter controls (#btn-add-filter) are open and clickable in both v2 and v3 layouts."""
+    is_open = bool(
+        page.evaluate(
+            """() => {
+                const sb = document.getElementById("sidebar");
+                if (sb) {
+                    if (sb.classList.contains("collapsed")) return false;
+                    if (sb.getBoundingClientRect().width < 80) return false;
+                }
+                const btn = document.getElementById("btn-add-filter");
+                if (!btn) return false;
+                const r = btn.getBoundingClientRect();
+                return r.width > 0 && r.height > 0 && r.right > 0;
+            }"""
+        )
+    )
+    if is_open:
         return
     # v3 icon rail filter launcher first, then v2 sidebar toggle and generic fallbacks
     for sel in (
         "#rail-panel-filters",
+        "#btn-toggle-sidebar",
         '[data-drawer="filters"]',
         '[data-panel="filters"]',
         "#rail-filters",
         "#btn-open-filters",
-        "#btn-toggle-sidebar",
     ):
         loc = page.locator(sel)
         if loc.count() > 0 and loc.first.is_visible():
             loc.first.click()
             try:
-                page.locator("#btn-add-filter").wait_for(state="visible", timeout=5_000)
+                page.wait_for_function(
+                    """() => {
+                        const sb = document.getElementById("sidebar");
+                        if (sb && (sb.classList.contains("collapsed") || sb.getBoundingClientRect().width < 80)) {
+                            return false;
+                        }
+                        const btn = document.getElementById("btn-add-filter");
+                        if (!btn) return false;
+                        const r = btn.getBoundingClientRect();
+                        return r.width > 0 && r.height > 0;
+                    }""",
+                    timeout=5_000,
+                )
+                page.wait_for_timeout(150)
                 return
             except Exception:
                 continue
@@ -503,7 +535,7 @@ def benchmark_t1_online_cached_reload(
 
                 def _wait_sample_table_painted() -> None:
                     # Click Load Sample Dataset CTA (works on v2 empty state & v3 start screen)
-                    sample_btn = page.locator("#btn-empty-load-sample, #btn-load-sample").first
+                    sample_btn = page.locator("#btn-empty-load-sample:visible, #btn-load-sample:visible").first
                     sample_btn.wait_for(state="visible", timeout=30_000)
                     sample_btn.click()
                     # Wait until real 2,000-row sample table is rendered and painted
@@ -1326,7 +1358,7 @@ def benchmark_t7_requests_per_filter_change(
         mon = _PageMonitors(page, srv.base_url)
 
         page.goto(srv.base_url, wait_until="networkidle", timeout=30_000)
-        sample_btn = page.locator("#btn-empty-load-sample, #btn-load-sample").first
+        sample_btn = page.locator("#btn-empty-load-sample:visible, #btn-load-sample:visible").first
         sample_btn.click()
         page.wait_for_function(
             """() => (document.getElementById("row-badge")?.textContent || "").includes("2,000 / 2,000")""",

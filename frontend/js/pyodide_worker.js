@@ -12,6 +12,19 @@ import { loadPyodide } from "../pyodide/pyodide.mjs";
 let pyodideReadyPromise = null;
 let pyodideInstance = null;
 let dispatchFn = null;
+let plotlyMountedInFs = false;
+
+async function ensurePlotlyMounted(pyodide) {
+  if (plotlyMountedInFs) {
+    return;
+  }
+  const plotlyUrl = new URL("../vendor/plotly-2.35.2.min.js", self.location.href).href;
+  const plotlyText = await fetchTextOrThrow(plotlyUrl);
+  const targetPath = "/datalens/frontend/vendor/plotly-2.35.2.min.js";
+  mkdirParents(pyodide, targetPath);
+  pyodide.FS.writeFile(targetPath, plotlyText, { encoding: "utf8" });
+  plotlyMountedInFs = true;
+}
 
 function postStatus(message, pct) {
   self.postMessage({ type: "status", message: message, pct: pct });
@@ -32,7 +45,7 @@ function mkdirParents(pyodide, filePath) {
 }
 
 async function fetchTextOrThrow(url) {
-  const res = await fetch(url, { cache: "no-store" });
+  const res = await fetch(url);
   if (!res.ok) {
     throw new Error(`Failed to fetch bundled asset ${url} (HTTP ${res.status})`);
   }
@@ -40,7 +53,7 @@ async function fetchTextOrThrow(url) {
 }
 
 async function fetchBytesOrThrow(url) {
-  const res = await fetch(url, { cache: "no-store" });
+  const res = await fetch(url);
   if (!res.ok) {
     throw new Error(`Failed to fetch bundled asset ${url} (HTTP ${res.status})`);
   }
@@ -162,9 +175,18 @@ self.addEventListener("message", async (evt) => {
 
     const method = msg.method || "GET";
     const path = msg.path || "/";
+    const cleanPath = String(path).split("?", 1)[0].replace(/\/+$/, "") || "/";
     const bodyText = typeof msg.bodyText === "string" ? msg.bodyText : null;
     const formFields = msg.formFields && typeof msg.formFields === "object" ? msg.formFields : null;
     const hasFile = msg.fileBytes instanceof ArrayBuffer;
+
+    // BUG-V3-11: Lazily mount local Plotly bundle only when exporting interactive HTML dashboards/reports
+    if (
+      String(method).toUpperCase() === "POST" &&
+      (cleanPath === "/api/export/dashboard-html" || cleanPath === "/api/export/report")
+    ) {
+      await ensurePlotlyMounted(pyodide);
+    }
 
     let pyBytes = null;
     let pyForm = null;

@@ -11,6 +11,16 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+try:
+    import pyarrow as _pa
+    import pyarrow.compute as _pc
+
+    _HAS_PYARROW: bool = True
+except ImportError:  # pragma: no cover - Pyodide WebAssembly runtime omits pyarrow
+    _pa = None
+    _pc = None
+    _HAS_PYARROW = False
+
 from backend.ingest import compute_missing_pct, serialize_scalar
 from backend.models import (
     ColumnStatsResponse,
@@ -390,6 +400,91 @@ def _evaluate_group(
 
 
 _NUMERIC_SEARCH_CHARS: frozenset[str] = frozenset("0123456789.+-einf")
+_INT_SEARCH_CHARS: frozenset[str] = frozenset("0123456789-")
+_FIXED_FLOAT_SEARCH_CHARS: frozenset[str] = frozenset("0123456789.-")
+
+
+def _match_numeric_column_pyarrow(
+    series: pd.Series,
+    candidate_mask: np.ndarray,
+    query_lower: str,
+    combined: np.ndarray,
+) -> bool:
+    """Exact-parity PyArrow C++ fast path for numeric substring search.
+
+    Returns True if handled, or False to fall back to Pandas ``series.astype(str)``.
+    Mathematical parity guarantee:
+      - All integer dtypes format identically in Python ``str`` and PyArrow ``cast(string)``.
+      - For IEEE-754 float64 values, finite non-integer values in ``[1e-4, 1e10)`` format
+        bit-for-bit identically in Python ``float.__str__`` and PyArrow ``cast(string)``;
+        all remaining edge values (exact integers needing ``.0``, ``|x| < 1e-4``,
+        ``|x| >= 1e10``, and ``±inf``) are evaluated via exact Pandas ``astype(str)``.
+    """
+    if not _HAS_PYARROW:
+        return False
+
+    dtype = series.dtype
+    if pd.api.types.is_bool_dtype(dtype):
+        return False
+
+    # Integer dtypes (numpy int/uint and nullable Pandas Int*/UInt*)
+    if pd.api.types.is_integer_dtype(dtype):
+        if not set(query_lower).issubset(_INT_SEARCH_CHARS):
+            return True
+        cand_idx = np.flatnonzero(candidate_mask)
+        sub_vals = series.iloc[cand_idx].to_numpy(copy=False)
+        str_arr = _pc.cast(_pa.array(sub_vals), _pa.string())
+        hit = (
+            _pc.match_substring(str_arr, query_lower, ignore_case=False)
+            .fill_null(False)
+            .to_numpy(zero_copy_only=False)
+            .astype(bool, copy=False)
+        )
+        if hit.any():
+            combined[cand_idx[hit]] = True
+        return True
+
+    # IEEE-754 float64 (and nullable Float64Dtype)
+    if dtype == np.float64 or isinstance(dtype, pd.Float64Dtype):
+        vals = series.to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
+        abs_v = np.abs(vals)
+        is_finite = np.isfinite(vals)
+        # Partition non-null candidates into PyArrow-identical normal floats vs exact-Python edge floats
+        normal_mask = (
+            candidate_mask
+            & is_finite
+            & (abs_v >= 1e-4)
+            & (abs_v < 1e10)
+            & (vals != np.trunc(vals))
+        )
+        edge_mask = candidate_mask & (~normal_mask)
+
+        # Normal fixed-point floats in [1e-4, 1e10) can only contain digits, '.', and '-'
+        if set(query_lower).issubset(_FIXED_FLOAT_SEARCH_CHARS) and normal_mask.any():
+            n_idx = np.flatnonzero(normal_mask)
+            str_arr = _pc.cast(_pa.array(vals[n_idx], type=_pa.float64()), _pa.string())
+            hit = (
+                _pc.match_substring(str_arr, query_lower, ignore_case=False)
+                .fill_null(False)
+                .to_numpy(zero_copy_only=False)
+                .astype(bool, copy=False)
+            )
+            if hit.any():
+                combined[n_idx[hit]] = True
+
+        if edge_mask.any():
+            e_idx = np.flatnonzero(edge_mask)
+            sub_matched = (
+                series.iloc[e_idx]
+                .astype(str)
+                .str.contains(query_lower, case=False, regex=False, na=False)
+                .to_numpy(dtype=bool)
+            )
+            if sub_matched.any():
+                combined[e_idx[sub_matched]] = True
+        return True
+
+    return False
 
 
 def _evaluate_search(
@@ -413,9 +508,11 @@ def _evaluate_search(
         if col not in df.columns:
             raise FilterError(f"Unknown search column: {col!r}.")
 
+    query_lower = query.lower()
+
     # A non-null IEEE-754 float or int64 formatted as string can only contain characters in
     # "0123456789.+-einf" (case-insensitive). Skip numeric stringification when mathematically impossible.
-    can_match_numeric = set(query.lower()).issubset(_NUMERIC_SEARCH_CHARS)
+    can_match_numeric = set(query_lower).issubset(_NUMERIC_SEARCH_CHARS)
 
     # Scan fast string/categorical columns first so already-matched rows short-circuit numeric scans.
     str_cols: list[str] = []
@@ -429,12 +526,12 @@ def _evaluate_search(
     for col in (*str_cols, *other_cols):
         series = df[col]
         col_type = column_types.get(col)
-        if (
-            not can_match_numeric
-            and col_type == "numeric"
+        is_numeric_col = (
+            col_type == "numeric"
             and pd.api.types.is_numeric_dtype(series.dtype)
             and not pd.api.types.is_bool_dtype(series.dtype)
-        ):
+        )
+        if not can_match_numeric and is_numeric_col:
             continue
 
         notna = series.notna().to_numpy(dtype=bool)
@@ -447,6 +544,10 @@ def _evaluate_search(
                 query, case=False, regex=False, na=False
             ).to_numpy(dtype=bool)
             combined |= matched & notna
+        elif is_numeric_col and _match_numeric_column_pyarrow(
+            series, candidate_mask, query_lower, combined
+        ):
+            pass
         else:
             # Convert only non-null candidate entries to string so NaN/None never match.
             if candidate_mask.all():

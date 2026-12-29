@@ -300,13 +300,22 @@ def test_v3_p1_single_api_request_per_filter_change_with_panels_closed(
         f"Expected strictly 1 POST /api/query with panels closed, got {api_requests}"
     )
 
-    # Filter/search change #2 (clear search) -> strictly 1 request (POST /api/query)
+    # Filter/search change #2 (uncached new search) -> strictly 1 request (POST /api/query)
+    api_requests.clear()
+    page.locator("#table-global-search").fill("Vehicle")
+    expect(page.locator("#row-badge")).not_to_contain_text("2,000 / 2,000 rows")
+    page.wait_for_timeout(1600)
+    assert api_requests == ["POST /api/query"], (
+        f"Expected strictly 1 POST /api/query on uncached search change, got {api_requests}"
+    )
+
+    # Return to already-computed unfiltered view (clear search) -> client LRU cache hit (0 requests, V3-42)
     api_requests.clear()
     page.locator("#table-global-search").fill("")
     expect(page.locator("#row-badge")).to_contain_text("2,000 / 2,000 rows")
     page.wait_for_timeout(1600)
-    assert api_requests == ["POST /api/query"], (
-        f"Expected strictly 1 POST /api/query on search clear, got {api_requests}"
+    assert api_requests == [], (
+        f"Expected 0 network requests when returning to cached unfiltered view, got {api_requests}"
     )
 
     # Opening Filters & Inspector on demand flushes deferred /facets and /column-stats

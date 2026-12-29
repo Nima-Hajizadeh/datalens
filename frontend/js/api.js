@@ -11,10 +11,13 @@ import {
   showSessionExpiredError,
   showToast,
 } from "./dom.js";
-import { emit } from "./state.js";
+import { emit, on } from "./state.js";
 import {
   formDataToWorkerPayload,
   isBrowserMode,
+  isPyodideEngineLoaded,
+  isPyodideRequiredForRequest,
+  onPyodideEngineStatus,
   workerRequest,
 } from "./pyodide_client.js";
 
@@ -287,15 +290,210 @@ export function normalizeErrorMessage(status, rawDetail) {
   return detail || `Request failed with HTTP ${status}.`;
 }
 
+// === Bounded Client-Side Read-Query LRU Cache (V3-41: <= 50 ms view return) ===
+
+const MAX_CLIENT_CACHE_ENTRIES = 64;
+const MAX_CACHED_PAYLOAD_CHARS = 2_000_000;
+const clientQueryCache = new Map(); // cacheKey -> { data, datasetId }
+
+function normalizeApiPath(url) {
+  return String(url || "/").split("?", 1)[0].replace(/\/+$/, "") || "/";
+}
+
+function isCacheableReadRequest(method, cleanPath) {
+  if (method !== "POST") {
+    return false;
+  }
+  if (cleanPath === "/api/query" || cleanPath === "/api/column-stats") {
+    return true;
+  }
+  return /^\/api\/datasets\/[^/]+\/(?:facets|profiles)$/.test(cleanPath);
+}
+
+function isReadOnlyApiRequest(method, cleanPath) {
+  if (method === "GET" || method === "HEAD") {
+    return true;
+  }
+  if (method !== "POST") {
+    return false;
+  }
+  if (
+    cleanPath === "/api/query" ||
+    cleanPath === "/api/column-stats" ||
+    cleanPath === "/api/stats" ||
+    cleanPath === "/api/stats/code" ||
+    cleanPath === "/api/plot" ||
+    cleanPath === "/api/volcano-hits" ||
+    cleanPath === "/api/generate-code" ||
+    cleanPath === "/api/upload/preview" ||
+    cleanPath === "/api/datasets/join/preview" ||
+    cleanPath === "/api/transforms/extract-tokens/preview" ||
+    cleanPath === "/api/batch/preflight" ||
+    cleanPath === "/api/batch/recipe/export" ||
+    cleanPath === "/api/batch/code" ||
+    cleanPath.startsWith("/api/batch/plots/") ||
+    cleanPath === "/api/dashboard/kpi" ||
+    cleanPath === "/api/dashboard/code" ||
+    cleanPath === "/api/project/save" ||
+    cleanPath.startsWith("/api/bio/") ||
+    cleanPath.startsWith("/api/export")
+  ) {
+    return true;
+  }
+  return /^\/api\/datasets\/[^/]+\/(?:facets|profiles|autocomplete|quality|clusters|steps\/\d+\/diff)$/.test(
+    cleanPath
+  );
+}
+
+function extractDatasetIdForCache(cleanPath, bodyText) {
+  const m = /^\/api\/datasets\/([^/]+)(?:\/|$)/.exec(cleanPath);
+  if (m && m[1] !== "join" && m[1] !== "concat") {
+    try {
+      return decodeURIComponent(m[1]);
+    } catch {
+      return m[1];
+    }
+  }
+  if (typeof bodyText === "string" && bodyText.length > 0) {
+    try {
+      const parsed = JSON.parse(bodyText);
+      if (parsed && typeof parsed.dataset_id === "string") {
+        return parsed.dataset_id;
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function makeClientCacheKey(method, cleanPath, bodyText) {
+  return `${method}|${cleanPath}|${typeof bodyText === "string" ? bodyText : ""}`;
+}
+
+function cloneCachedPayload(data) {
+  if (typeof structuredClone === "function") {
+    return structuredClone(data);
+  }
+  return JSON.parse(JSON.stringify(data));
+}
+
+export function invalidateClientQueryCache(datasetId = null) {
+  if (!datasetId) {
+    clientQueryCache.clear();
+    return;
+  }
+  for (const [key, entry] of clientQueryCache.entries()) {
+    if (!entry.datasetId || entry.datasetId === datasetId) {
+      clientQueryCache.delete(key);
+    }
+  }
+}
+
+export function getClientQueryCacheSize() {
+  return clientQueryCache.size;
+}
+
+export function hasCachedJsonResponse(url, options = {}) {
+  const method = String(options.method || "GET").toUpperCase();
+  const cleanPath = normalizeApiPath(url);
+  if (!isCacheableReadRequest(method, cleanPath)) {
+    return false;
+  }
+  const bodyText = typeof options.body === "string" ? options.body : "";
+  return clientQueryCache.has(makeClientCacheKey(method, cleanPath, bodyText));
+}
+
+/**
+ * Synchronously consume a cached read-query response (refreshing LRU order and cancelling any
+ * superseded in-flight request in the same family) so cached view returns update DOM in 0 ms.
+ * Callers must treat the returned `data` object as read-only.
+ */
+export function consumeCachedJsonResponseSync(url, options = {}, family = null) {
+  const method = String(options.method || "GET").toUpperCase();
+  const cleanPath = normalizeApiPath(url);
+  if (!isCacheableReadRequest(method, cleanPath)) {
+    return { hit: false, data: null };
+  }
+  const bodyText = typeof options.body === "string" ? options.body : "";
+  const cacheKey = makeClientCacheKey(method, cleanPath, bodyText);
+  if (!clientQueryCache.has(cacheKey)) {
+    return { hit: false, data: null };
+  }
+  if (family) {
+    ensureFamily(family);
+    if (controllers[family]) {
+      controllers[family].abort();
+      controllers[family] = null;
+    }
+    ++reqSeq[family];
+  }
+  const entry = clientQueryCache.get(cacheKey);
+  clientQueryCache.delete(cacheKey);
+  clientQueryCache.set(cacheKey, entry);
+  return { hit: true, data: entry.data };
+}
+
+function storeClientCacheEntry(cacheKey, datasetId, data, approxChars) {
+  if (approxChars > MAX_CACHED_PAYLOAD_CHARS) {
+    return;
+  }
+  if (clientQueryCache.has(cacheKey)) {
+    clientQueryCache.delete(cacheKey);
+  }
+  clientQueryCache.set(cacheKey, { data: cloneCachedPayload(data), datasetId });
+  while (clientQueryCache.size > MAX_CLIENT_CACHE_ENTRIES) {
+    const oldestKey = clientQueryCache.keys().next().value;
+    clientQueryCache.delete(oldestKey);
+  }
+}
+
+on("dataset-cleared", () => {
+  invalidateClientQueryCache();
+});
+
 // === Fetch JSON ===
 
 /**
  * Perform a JSON request with per-family AbortController cancellation,
- * sequence staleness guard, HTTP 404 session-expired handling, and >400ms progress bar.
+ * sequence staleness guard, HTTP 404 session-expired handling, bounded read-query LRU cache,
+ * lazy-Pyodide status piping, and >400ms progress bar.
  */
 export async function fetchJson(url, options = {}, family = null, meta = {}) {
   let seq = 0;
   const fetchOptions = Object.assign({}, options);
+  const method = String(fetchOptions.method || "GET").toUpperCase();
+  const cleanPath = normalizeApiPath(url);
+  const bodyText = typeof fetchOptions.body === "string" ? fetchOptions.body : null;
+
+  // Browser-mode T1 optimization: defer silent background quality pre-scans until Pyodide
+  // is already loaded or the user explicitly opens the Quality tab (keeps qualityStale=true).
+  if (
+    isBrowserMode() &&
+    !isPyodideEngineLoaded() &&
+    meta.silentProgress === true &&
+    /^\/api\/datasets\/[^/]+\/quality$/.test(cleanPath)
+  ) {
+    return { aborted: true, data: null };
+  }
+
+  // Fast client-side LRU cache hit for already-computed read views (<= 50 ms view return)
+  const cacheable = !meta.skipCache && isCacheableReadRequest(method, cleanPath);
+  const cacheKey = cacheable ? makeClientCacheKey(method, cleanPath, bodyText) : null;
+  if (cacheable && clientQueryCache.has(cacheKey)) {
+    if (family) {
+      ensureFamily(family);
+      if (controllers[family]) {
+        controllers[family].abort();
+        controllers[family] = null;
+      }
+      ++reqSeq[family];
+    }
+    const cachedEntry = clientQueryCache.get(cacheKey);
+    clientQueryCache.delete(cacheKey);
+    clientQueryCache.set(cacheKey, cachedEntry);
+    return { aborted: false, data: cloneCachedPayload(cachedEntry.data) };
+  }
 
   if (family) {
     ensureFamily(family);
@@ -308,15 +506,42 @@ export async function fetchJson(url, options = {}, family = null, meta = {}) {
     fetchOptions.signal = controller.signal;
   }
 
+  const willBootPyodide =
+    isBrowserMode() &&
+    !isPyodideEngineLoaded() &&
+    isPyodideRequiredForRequest(method, cleanPath, bodyText, null);
+
   const silentFamilies = new Set(["autocomplete", "profiles", "facets"]);
   const trackProgress =
+    willBootPyodide ||
     meta.showProgress === true ||
     (!meta.silentProgress && family !== null && !silentFamilies.has(family));
   const progress = trackProgress
-    ? startProgressOp(family, meta.progressLabel || "Running request...")
+    ? startProgressOp(
+        family || "pyodide",
+        willBootPyodide
+          ? "Loading Python scientific engine (first analysis only)..."
+          : meta.progressLabel || "Running request...",
+        willBootPyodide ? { immediate: true, initialPct: 5 } : {}
+      )
     : null;
 
+  let unsubPyStatus = null;
+  if (willBootPyodide && progress) {
+    unsubPyStatus = onPyodideEngineStatus(({ message, pct, ready }) => {
+      if (!ready) {
+        progress.setPercent(typeof pct === "number" ? pct : null, message);
+      } else {
+        progress.setPercent(null, meta.progressLabel || "Running analysis...");
+      }
+    });
+  }
+
   const clearActiveController = () => {
+    if (unsubPyStatus) {
+      unsubPyStatus();
+      unsubPyStatus = null;
+    }
     if (family && controllers[family] && fetchOptions.signal === controllers[family].signal) {
       controllers[family] = null;
     }
@@ -330,9 +555,9 @@ export async function fetchJson(url, options = {}, family = null, meta = {}) {
     try {
       if (isBrowserMode()) {
         response = await workerRequest({
-          method: fetchOptions.method || "GET",
+          method,
           path: url,
-          bodyText: typeof fetchOptions.body === "string" ? fetchOptions.body : null,
+          bodyText,
           signal: fetchOptions.signal || null,
         });
       } else {
@@ -366,8 +591,11 @@ export async function fetchJson(url, options = {}, family = null, meta = {}) {
     }
 
     let data;
+    let rawChars = 0;
     try {
-      data = await response.json();
+      const text = await response.text();
+      rawChars = text.length;
+      data = JSON.parse(text);
     } catch {
       if (family && seq !== reqSeq[family]) {
         return { aborted: true, data: null };
@@ -377,6 +605,22 @@ export async function fetchJson(url, options = {}, family = null, meta = {}) {
 
     if (family && seq !== reqSeq[family]) {
       return { aborted: true, data: null };
+    }
+
+    // Invalidate cached views after any dataset mutation; cache successful read views.
+    if (!isReadOnlyApiRequest(method, cleanPath)) {
+      if (cleanPath === "/api/project/load") {
+        invalidateClientQueryCache();
+      } else {
+        invalidateClientQueryCache(extractDatasetIdForCache(cleanPath, bodyText));
+      }
+    } else if (cacheable && cacheKey) {
+      storeClientCacheEntry(
+        cacheKey,
+        extractDatasetIdForCache(cleanPath, bodyText),
+        data,
+        rawChars
+      );
     }
 
     return { aborted: false, data };
@@ -402,11 +646,41 @@ export async function fetchBlob(url, options = {}, family = "export", meta = {})
     fetchOptions.signal = controller.signal;
   }
 
-  const progress = meta.silentProgress
-    ? null
-    : startProgressOp(family, meta.progressLabel || "Preparing download...");
+  const method = String(fetchOptions.method || "GET").toUpperCase();
+  const cleanPath = normalizeApiPath(url);
+  const bodyText = typeof fetchOptions.body === "string" ? fetchOptions.body : null;
+  const willBootPyodide =
+    isBrowserMode() &&
+    !isPyodideEngineLoaded() &&
+    isPyodideRequiredForRequest(method, cleanPath, bodyText, null);
+
+  const progress =
+    meta.silentProgress && !willBootPyodide
+      ? null
+      : startProgressOp(
+          family || "export",
+          willBootPyodide
+            ? "Loading Python scientific engine (first export only)..."
+            : meta.progressLabel || "Preparing download...",
+          willBootPyodide ? { immediate: true, initialPct: 5 } : {}
+        );
+
+  let unsubPyStatus = null;
+  if (willBootPyodide && progress) {
+    unsubPyStatus = onPyodideEngineStatus(({ message, pct, ready }) => {
+      if (!ready) {
+        progress.setPercent(typeof pct === "number" ? pct : null, message);
+      } else {
+        progress.setPercent(null, meta.progressLabel || "Preparing download...");
+      }
+    });
+  }
 
   const cleanup = () => {
+    if (unsubPyStatus) {
+      unsubPyStatus();
+      unsubPyStatus = null;
+    }
     if (family && controllers[family] && fetchOptions.signal === controllers[family].signal) {
       controllers[family] = null;
     }
@@ -490,6 +764,7 @@ export function uploadWithProgress(url, formData, onProgress = null, family = "u
   if (isBrowserMode()) {
     const controller = new AbortController();
     controllers[family] = controller;
+    let unsubPyStatus = null;
     return (async () => {
       try {
         const { fileBytes, formFields } = await formDataToWorkerPayload(
@@ -498,7 +773,7 @@ export function uploadWithProgress(url, formData, onProgress = null, family = "u
             if (seq === reqSeq[family]) {
               const label =
                 info.pct >= 100
-                  ? "Parsing dataset in browser Python..."
+                  ? "Parsing dataset in browser..."
                   : `Reading file... ${Math.round(info.pct)}%`;
               progress.setPercent(info.pct, label);
               if (typeof onProgress === "function") {
@@ -510,7 +785,21 @@ export function uploadWithProgress(url, formData, onProgress = null, family = "u
         if (controller.signal.aborted || seq !== reqSeq[family]) {
           return { aborted: true, data: null };
         }
-        progress.setPercent(null, "Parsing dataset in browser Python...");
+        const needsPyodide =
+          !isPyodideEngineLoaded() &&
+          isPyodideRequiredForRequest("POST", url, null, formFields);
+        if (needsPyodide) {
+          progress.setPercent(5, "Loading Python engine for file import...");
+          unsubPyStatus = onPyodideEngineStatus(({ message, pct, ready }) => {
+            if (!ready) {
+              progress.setPercent(typeof pct === "number" ? pct : null, message);
+            } else {
+              progress.setPercent(null, "Parsing dataset in Python engine...");
+            }
+          });
+        } else {
+          progress.setPercent(null, "Parsing dataset in browser...");
+        }
         const response = await workerRequest({
           method: "POST",
           path: url,
@@ -534,6 +823,9 @@ export function uploadWithProgress(url, formData, onProgress = null, family = "u
           );
         }
         const parsed = await response.json();
+        if (normalizeApiPath(url) === "/api/upload") {
+          invalidateClientQueryCache();
+        }
         return { aborted: false, data: parsed };
       } catch (err) {
         if (err && err.name === "AbortError") {
@@ -548,6 +840,10 @@ export function uploadWithProgress(url, formData, onProgress = null, family = "u
           false
         );
       } finally {
+        if (unsubPyStatus) {
+          unsubPyStatus();
+          unsubPyStatus = null;
+        }
         if (controllers[family] === controller) {
           controllers[family] = null;
         }
@@ -635,6 +931,9 @@ export function uploadWithProgress(url, formData, onProgress = null, family = "u
         if (parsed === null) {
           reject(new ApiError(status, "Server returned invalid JSON after upload.", false));
           return;
+        }
+        if (normalizeApiPath(url) === "/api/upload") {
+          invalidateClientQueryCache();
         }
         resolve({ aborted: false, data: parsed });
         return;

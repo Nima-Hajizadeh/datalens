@@ -32,6 +32,7 @@ const GENE_GUARD_LABELS = {
 };
 
 let qualityStale = true;
+let qualityRendered = false;
 let qualityEventsBound = false;
 let qualityBgTimer = null;
 
@@ -61,6 +62,7 @@ export function updateQualityBadge(report) {
 /** Fetch Data Quality & Gene Guard report for active dataset + filters (POST /api/datasets/{id}/quality). */
 export async function fetchDataQuality(opts = {}) {
   if (!state.datasetId) {
+    qualityRendered = false;
     updateQualityBadge(null);
     renderQualityReport(null);
     return null;
@@ -85,7 +87,12 @@ export async function fetchDataQuality(opts = {}) {
     qualityStale = false;
     state.lastQualityReport = res.data;
     updateQualityBadge(res.data);
-    renderQualityReport(res.data);
+    if (state.activeTab === "quality") {
+      renderQualityReport(res.data);
+      qualityRendered = true;
+    } else {
+      qualityRendered = false;
+    }
     return res.data;
   } catch (err) {
     if (!opts.silent && !err.handled) {
@@ -398,6 +405,7 @@ export function bindQualityEvents() {
 
   on("dataset-loaded", () => {
     qualityStale = true;
+    qualityRendered = false;
     if (qualityBgTimer !== null) {
       window.clearTimeout(qualityBgTimer);
       qualityBgTimer = null;
@@ -405,6 +413,10 @@ export function bindQualityEvents() {
     if (state.activeTab === "quality") {
       fetchDataQuality({ silent: false });
     } else {
+      const qc = byId("quality-content");
+      if (qc) {
+        clearChildren(qc);
+      }
       const targetDatasetId = state.datasetId;
       qualityBgTimer = window.setTimeout(() => {
         qualityBgTimer = null;
@@ -417,6 +429,7 @@ export function bindQualityEvents() {
 
   on("dataset-cleared", () => {
     qualityStale = true;
+    qualityRendered = false;
     if (qualityBgTimer !== null) {
       window.clearTimeout(qualityBgTimer);
       qualityBgTimer = null;
@@ -427,14 +440,20 @@ export function bindQualityEvents() {
 
   on("filters-changed", () => {
     qualityStale = true;
+    qualityRendered = false;
     if (state.activeTab === "quality") {
       fetchDataQuality({ silent: false });
     }
   });
 
   on("tab-activated", (tab) => {
-    if (tab === "quality" && qualityStale && state.datasetId) {
-      fetchDataQuality({ silent: false });
+    if (tab === "quality" && state.datasetId) {
+      if (qualityStale) {
+        fetchDataQuality({ silent: false });
+      } else if (!qualityRendered && state.lastQualityReport) {
+        renderQualityReport(state.lastQualityReport);
+        qualityRendered = true;
+      }
     }
   });
 }
