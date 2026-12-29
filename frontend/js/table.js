@@ -899,6 +899,9 @@ export function toggleSparklines() {
 // === Cell Selection & Copy to Clipboard as TSV (B13) ===
 
 function clearCellSelection() {
+  if (!selectionAnchor && !selectionEnd) {
+    return;
+  }
   selectionAnchor = null;
   selectionEnd = null;
   const tableBody = byId("table-body");
@@ -1366,9 +1369,8 @@ function renderTableHeader(slice) {
 
   const headerSig = buildHeaderSignature(slice);
   if (headerSig === lastHeaderSignature && tableHead.children.length > 0) {
-    if (state.showSparklines) {
-      patchHeaderSparklines();
-    }
+    // Headers and showSparklines state are unchanged; fetchColumnProfiles() and
+    // toggleSparklines() already patch sparkline SVGs whenever profiles update.
     return;
   }
   lastHeaderSignature = headerSig;

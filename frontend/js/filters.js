@@ -872,7 +872,9 @@ function buildRuleCardElement(rule, ownerGroup, focusTracker) {
     rule.enabled = enableToggle.checked;
     enableToggle.title = rule.enabled ? "Disable rule" : "Enable rule";
     updateCardCompletenessUI(card, incompleteBadge, rule);
-    renderQuickFacets();
+    if (Array.isArray(state.facets) && state.facets.some((f) => f.column === rule.column)) {
+      renderQuickFacets();
+    }
     recordFilterHistory(`${rule.enabled ? "Enable" : "Disable"} filter (${rule.column})`, before);
     flushFilterRefreshNow();
   });

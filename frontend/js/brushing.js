@@ -126,11 +126,16 @@ export function extractSelectionFromPlotlyEvent(eventData) {
 // Bi-Directional Highlight Synchronization (Plot <-> Table)
 // ---------------------------------------------------------------------------
 
+let hadTableHighlights = false;
+
 /** Highlight matching `<tr data-row-index="...">` rows inside `#table-body`. */
 export function syncTableRowHighlights(tbody = byId("table-body")) {
   if (!tbody) return;
-  const rows = tbody.querySelectorAll("tr[data-row-index]");
   const hasSelection = brushState.selectedRowIndices.size > 0;
+  if (!hasSelection && !hadTableHighlights) {
+    return;
+  }
+  const rows = tbody.querySelectorAll("tr[data-row-index]");
   for (const tr of rows) {
     const raw = tr.dataset.rowIndex;
     const idx = raw !== undefined ? Number(raw) : NaN;
@@ -142,6 +147,7 @@ export function syncTableRowHighlights(tbody = byId("table-body")) {
       tr.removeAttribute("aria-selected");
     }
   }
+  hadTableHighlights = hasSelection;
 }
 
 /** Highlight matching points on all registered live Plotly canvases (Table -> Plot). */

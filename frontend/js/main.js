@@ -373,6 +373,34 @@ function updateComposerBadge() {
 
 // === Coordinated Multi-View Refresh (Strictly 1 API Request When Panels Closed) ===
 
+let sidebarRefreshToken = 0;
+
+function runSidebarSecondaryRefreshes() {
+  if (!state.datasetId) {
+    return;
+  }
+  if (!isSidebarOpen()) {
+    stalePanels.inspector = true;
+    stalePanels.facets = true;
+    stalePanels.profiles = true;
+    return;
+  }
+  stalePanels.inspector = false;
+  fetchColumnStats();
+  if (isFacetsDrawerOpen()) {
+    stalePanels.facets = false;
+    fetchQuickFacets();
+  } else {
+    stalePanels.facets = true;
+  }
+  if (state.showSparklines && state.columns.length <= SPARKLINE_AUTO_MAX_COLS) {
+    stalePanels.profiles = false;
+    fetchColumnProfiles();
+  } else {
+    stalePanels.profiles = true;
+  }
+}
+
 export function refreshAllViews(reason = "filter") {
   if (!state.datasetId) {
     return;
@@ -380,6 +408,7 @@ export function refreshAllViews(reason = "filter") {
 
   const sidebarOpen = isSidebarOpen();
   const isLoad = reason === "load";
+  const token = ++sidebarRefreshToken;
 
   if (isLoad || state.activeTab !== "visualize" || isPanelVisibleInSplit("panel-table")) {
     stalePanels.table = false;
@@ -389,19 +418,27 @@ export function refreshAllViews(reason = "filter") {
   }
 
   if (sidebarOpen) {
-    stalePanels.inspector = false;
-    fetchColumnStats();
-    if (isFacetsDrawerOpen()) {
-      stalePanels.facets = false;
-      fetchQuickFacets();
+    if (isLoad) {
+      runSidebarSecondaryRefreshes();
     } else {
+      // Paint-prioritize the primary Data Table on Frame 1 before updating secondary
+      // sidebar panels (Inspector / Facets / Header Sparklines) immediately post-paint.
+      stalePanels.inspector = true;
       stalePanels.facets = true;
-    }
-    if (state.showSparklines && state.columns.length <= SPARKLINE_AUTO_MAX_COLS) {
-      stalePanels.profiles = false;
-      fetchColumnProfiles();
-    } else {
       stalePanels.profiles = true;
+      const runDeferred = () => {
+        if (token !== sidebarRefreshToken) {
+          return;
+        }
+        runSidebarSecondaryRefreshes();
+      };
+      if (typeof window.requestAnimationFrame === "function") {
+        window.requestAnimationFrame(() => {
+          window.setTimeout(runDeferred, 0);
+        });
+      } else {
+        window.setTimeout(runDeferred, 0);
+      }
     }
   } else {
     stalePanels.inspector = true;
@@ -688,6 +725,7 @@ function bindShellEvents() {
   });
 
   on("dataset-cleared", () => {
+    sidebarRefreshToken += 1;
     abortAllRequests();
     cancelPendingFilterRefresh();
     stalePanels.table = false;
