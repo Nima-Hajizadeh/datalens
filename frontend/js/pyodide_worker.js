@@ -2,9 +2,9 @@
  * DataLens Browser Mode — Dedicated Pyodide Web Worker.
  *
  * Loads a self-hosted Pyodide bundle from ../pyodide/ (zero external CDN requests),
- * installs bundled Python wheels, mounts backend/*.py and sample_data/research_sample.tsv
- * into Pyodide's in-memory filesystem, and dispatches every /api/* request through
- * the real Python module `backend.browser_api.dispatch`.
+ * installs bundled Python wheels, recursively mounts nested backend Python packages and
+ * sample_data/research_sample.tsv into Pyodide's in-memory filesystem, and dispatches
+ * every /api/* request through the real Python module `backend.browser_api.dispatch`.
  */
 
 import { loadPyodide } from "../pyodide/pyodide.mjs";
@@ -80,23 +80,43 @@ async function initPyodide() {
 
   postStatus("Mounting DataLens Python engine...", 85);
   const files = Array.isArray(manifest.files) ? manifest.files : [];
-  for (const relPath of files) {
-    const assetUrl = new URL(relPath, pyodideBaseUrl).href;
-    const targetPath = "/datalens/" + relPath;
+  const normalizedEntries = files.map((rawPath) => {
+    const relPath = String(rawPath).replace(/\\/g, "/").replace(/^\/+/, "");
+    if (!relPath || relPath.split("/").includes("..")) {
+      throw new Error(`Unsafe manifest asset path: ${rawPath}`);
+    }
+    return {
+      relPath,
+      assetUrl: new URL(relPath, pyodideBaseUrl).href,
+      isText: relPath.endsWith(".py"),
+    };
+  });
+
+  const fetched = await Promise.all(
+    normalizedEntries.map(async (entry) => ({
+      ...entry,
+      data: entry.isText
+        ? await fetchTextOrThrow(entry.assetUrl)
+        : await fetchBytesOrThrow(entry.assetUrl),
+    }))
+  );
+
+  for (const item of fetched) {
+    const targetPath = "/datalens/" + item.relPath;
     mkdirParents(pyodide, targetPath);
-    if (relPath.endsWith(".py")) {
-      const content = await fetchTextOrThrow(assetUrl);
-      pyodide.FS.writeFile(targetPath, content, { encoding: "utf8" });
+    if (item.isText) {
+      pyodide.FS.writeFile(targetPath, item.data, { encoding: "utf8" });
     } else {
-      const bytes = await fetchBytesOrThrow(assetUrl);
-      pyodide.FS.writeFile(targetPath, bytes);
+      pyodide.FS.writeFile(targetPath, item.data);
     }
   }
 
   dispatchFn = pyodide.runPython(`
+import importlib
 import sys
 if "/datalens" not in sys.path:
     sys.path.insert(0, "/datalens")
+importlib.invalidate_caches()
 import backend.browser_api as _browser_api
 _browser_api._set_sample_data_path("/datalens/sample_data/research_sample.tsv")
 _browser_api.dispatch

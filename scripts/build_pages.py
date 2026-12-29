@@ -6,7 +6,7 @@ Bundles:
 - _site/.nojekyll
 - Self-hosted Pyodide runtime + required WASM wheels (no CDN at runtime!)
 - Pinned pure-Python wheels (openpyxl, et_xmlfile) for .xlsx support
-- backend/*.py and sample_data/research_sample.tsv + bundle_manifest.json
+- backend/**/*.py (excluding server-only backend/main.py) and sample_data/research_sample.tsv + bundle_manifest.json
 """
 
 from __future__ import annotations
@@ -86,12 +86,25 @@ def _resolve_transitive_packages(lock_data: dict, roots: list[str]) -> list[tupl
     return sorted(selected.items(), key=lambda item: item[0])
 
 
+def _collect_backend_bundle_files(backend_dir: Path) -> list[Path]:
+    """Recursively collect relative backend/**/*.py paths, excluding server-only main.py and caches."""
+    collected: list[Path] = []
+    for py_file in backend_dir.rglob("*.py"):
+        rel = py_file.relative_to(backend_dir)
+        if any(part == "__pycache__" or part.startswith(".") for part in rel.parts):
+            continue
+        if rel.as_posix() == "main.py":
+            continue
+        collected.append(rel)
+    return sorted(collected, key=lambda p: p.as_posix())
+
+
 def build_site(out_dir: Path, cache_dir: Path | None = None) -> None:
     if out_dir.exists():
         shutil.rmtree(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Copy frontend assets (exclude legacy unused app.js? Keep it harmless or include all)
+    # 1. Copy frontend assets
     frontend_src = REPO_ROOT / "frontend"
     shutil.copytree(frontend_src, out_dir, dirs_exist_ok=True)
 
@@ -156,15 +169,17 @@ def build_site(out_dir: Path, cache_dir: Path | None = None) -> None:
         extra_wheel_rels.append(f"wheels/{whl_name}")
         total_bytes += len(whl_bytes)
 
-    # 6. Bundle backend/*.py (excluding server-only main.py) and sample dataset
+    # 6. Recursively bundle backend/**/*.py (excluding server-only backend/main.py) and sample dataset
     manifest_files: list[str] = []
+    backend_src = REPO_ROOT / "backend"
     backend_out = pyodide_dir / "backend"
     backend_out.mkdir(parents=True, exist_ok=True)
-    for py_file in sorted((REPO_ROOT / "backend").glob("*.py")):
-        if py_file.name == "main.py":
-            continue
-        shutil.copy2(py_file, backend_out / py_file.name)
-        manifest_files.append(f"backend/{py_file.name}")
+    for rel_path in _collect_backend_bundle_files(backend_src):
+        src_file = backend_src / rel_path
+        dst_file = backend_out / rel_path
+        dst_file.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src_file, dst_file)
+        manifest_files.append(f"backend/{rel_path.as_posix()}")
 
     sample_out = pyodide_dir / "sample_data"
     sample_out.mkdir(parents=True, exist_ok=True)
