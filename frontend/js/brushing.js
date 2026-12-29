@@ -696,5 +696,13 @@ export function initBrushing() {
   on("table-rendered", () => {
     syncTableRowHighlights();
   });
+  on("bio-plot-brushed", (payload) => {
+    if (payload && Array.isArray(payload.row_indices) && payload.row_indices.length > 0) {
+      brushState.chartType = payload.analysis || "bio";
+      setTableRowSelection(payload.row_indices, { keepBounds: false });
+      brushState.source = "plot";
+      renderBrushDrawer();
+    }
+  });
   bindTableRowBrushing();
 }

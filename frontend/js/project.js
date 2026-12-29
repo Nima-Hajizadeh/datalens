@@ -10,6 +10,7 @@ import { getBatchStudioState } from "./batch_pipeline.js";
 import { buildPlotRequestSpec, getChartConfig, vizState } from "./charts.js";
 import { getComposerConfig } from "./composer.js";
 import { applyDashboardConfig, getDashboardConfig } from "./dashboard.js";
+import { getPlateLayout, setPlateLayout } from "./plate_editor.js";
 import { applySplitViewConfig, getSplitViewConfig } from "./split_view.js";
 import {
   byId,
@@ -161,6 +162,9 @@ export async function generateAndShowCode({ openDialog = false, includeExtras = 
     if (state.lastStatsSpec) {
       body.stats_spec = state.lastStatsSpec;
     }
+    if (state.lastBioSpec) {
+      body.bio_spec = state.lastBioSpec;
+    }
     const plotSpec = buildApiPlotSpec();
     if (plotSpec) {
       body.plot_spec = plotSpec;
@@ -243,6 +247,7 @@ export async function exportJupyterNotebook() {
     filter_state: buildValidFilterState(),
     stats_spec: state.lastStatsSpec || null,
     plot_spec: buildApiPlotSpec(),
+    bio_spec: state.lastBioSpec || null,
   };
 
   try {
@@ -388,6 +393,8 @@ export async function saveProjectBundle() {
     dashboard: getDashboardConfig(),
     split_view: getSplitViewConfig(),
     batch_recipes: batchState && batchState.recipe ? [batchState.recipe] : [],
+    plate_layout: getPlateLayout(),
+    bio_assays: state.lastBioSpec ? [state.lastBioSpec] : [],
   };
 
   try {
@@ -478,6 +485,9 @@ export async function loadProjectBundleFile(file) {
     }
     if (ui.dashboard) {
       applyDashboardConfig(ui.dashboard);
+    }
+    if (ui.plate_layout) {
+      setPlateLayout(ui.plate_layout, { silent: true });
     }
     if (ui.active_tab) {
       emit("request-tab", ui.active_tab);

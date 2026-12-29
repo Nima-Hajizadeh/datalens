@@ -125,6 +125,9 @@ export const state = {
   composerPanels: [],
   lastStatsSpec: null,
   lastStatsResult: null,
+  lastBioSpec: null,
+  lastBioResult: null,
+  plateLayout: null,
   lastQualityReport: null,
   lastFile: null,
   lastGeneratedCode: "",
@@ -434,6 +437,8 @@ export function applyLoadedDataset(data, file = null) {
   }
   state.lastGeneratedCode = "";
   state.lastQualityReport = null;
+  state.lastBioSpec = null;
+  state.lastBioResult = null;
 }
 
 // === LocalStorage Session Autosave & Restore (B40) ===

@@ -5,6 +5,7 @@
  * Security invariant: Zero raw HTML string injection sinks. Zero external URLs.
  */
 
+import { BIO_ANALYSES, launchBioAnalysis } from "./bio_assays.js";
 import { CHART_TYPE_OPTIONS } from "./charts.js";
 import {
   byId,
@@ -170,6 +171,7 @@ function buildCommandRegistry() {
     { group: "Navigation", label: "Switch to Data Table", hint: "View", action: () => emit("request-tab", "table") },
     { group: "Navigation", label: "Switch to Data Quality & Gene Guard", hint: "View", action: () => emit("request-tab", "quality") },
     { group: "Navigation", label: "Switch to Statistics Workbench", hint: "View", action: () => emit("request-tab", "stats") },
+    { group: "Navigation", label: "Switch to Bio Assays & Scientific Workbench", hint: "27 engines", action: () => emit("request-tab", "assays") },
     { group: "Navigation", label: "Switch to Visualize / Publication Studio", hint: "View", action: () => emit("request-tab", "visualize") },
     { group: "Navigation", label: "Switch to Figure Composer", hint: "View", action: () => emit("request-tab", "composer") },
     { group: "Navigation", label: "Open Interactive Dashboard", hint: "View (M6)", action: () => emit("request-tab", "dashboard") },
@@ -266,6 +268,16 @@ function buildCommandRegistry() {
         emit("request-tab", "stats");
         selectStatsTest(st.id);
       },
+    });
+  }
+
+  // Launch Bio / Scientific Assay Analysis (all 27 engines)
+  for (const bio of BIO_ANALYSES) {
+    cmds.push({
+      group: "Bio & Assays",
+      label: `Bio: ${bio.label}`,
+      hint: bio.keywords,
+      action: () => launchBioAnalysis(bio.id),
     });
   }
 

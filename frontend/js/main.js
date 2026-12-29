@@ -23,6 +23,8 @@ import {
   onTabActivated as onVizTabActivated,
   vizState,
 } from "./charts.js";
+import { getBioState, initBioAssays, launchBioAnalysis } from "./bio_assays.js";
+import { getPlateLayout, setPlateLayout } from "./plate_editor.js";
 import {
   initBatchStudio,
   openBatchFigureExport,
@@ -126,7 +128,7 @@ import {
 } from "./upload.js";
 import { bindUxEvents, initSavedTheme, startInteractiveTour } from "./ux.js";
 
-const WORKSPACE_TABS = ["table", "visualize", "stats", "quality", "composer", "dashboard", "batch"];
+const WORKSPACE_TABS = ["table", "visualize", "stats", "assays", "quality", "composer", "dashboard", "batch"];
 const SPARKLINE_AUTO_MAX_COLS = 50;
 
 const PANEL_TITLES = {
@@ -452,27 +454,42 @@ async function executeTaskWorkflow(taskName) {
       variant: "success",
       duration: 4200,
     });
-  } else if (taskName === "fit-curve") {
-    switchTab("visualize");
-    const xCol = numCols.includes("score") ? "score" : numCols[0] || "";
-    const yCol = numCols.includes("expression_level")
-      ? "expression_level"
-      : numCols[1] || numCols[0] || "";
-    applyChartConfig({
-      chartType: "scatter",
-      scatter: {
-        ...vizState.scatter,
-        x: xCol,
-        x_scale: "linear",
-        y: yCol,
-        y_scale: "linear",
-        regression: true,
-      },
-    });
-    showToast("Curve Fit workflow ready — scatter plot with OLS trendline, equation, and R² enabled.", {
+  } else if (taskName === "dose-response") {
+    launchBioAnalysis("dose_response");
+    showToast("Bio Workbench ready — 4PL/5PL Dose-Response curve fitting selected.", {
       variant: "success",
       duration: 4200,
     });
+  } else if (taskName === "fit-curve") {
+    const hasDoseCol = numCols.some((c) => /(conc|dose|concentration)/i.test(c));
+    if (hasDoseCol) {
+      launchBioAnalysis("dose_response");
+      showToast("Dose-Response Workbench ready — detected concentration column for 4PL/5PL curve fit.", {
+        variant: "success",
+        duration: 4200,
+      });
+    } else {
+      switchTab("visualize");
+      const xCol = numCols.includes("score") ? "score" : numCols[0] || "";
+      const yCol = numCols.includes("expression_level")
+        ? "expression_level"
+        : numCols[1] || numCols[0] || "";
+      applyChartConfig({
+        chartType: "scatter",
+        scatter: {
+          ...vizState.scatter,
+          x: xCol,
+          x_scale: "linear",
+          y: yCol,
+          y_scale: "linear",
+          regression: true,
+        },
+      });
+      showToast("Curve Fit workflow ready — scatter plot with OLS trendline, equation, and R² enabled.", {
+        variant: "success",
+        duration: 4200,
+      });
+    }
   } else if (taskName === "make-figure") {
     switchTab("visualize");
     const chartType = catCols.length > 0 && numCols.length > 0 ? "violin" : "scatter";
@@ -610,6 +627,9 @@ function bindShellEvents() {
       launchTaskWorkflow(task, true);
     });
   }
+  byId("btn-task-dose-response")?.addEventListener("click", () => {
+    launchTaskWorkflow("dose-response", true);
+  });
 
   byId("btn-dismiss-error")?.addEventListener("click", clearError);
   byId("btn-dismiss-warning")?.addEventListener("click", dismissWarnings);
@@ -854,6 +874,10 @@ function exposeGlobals() {
     switchTab,
     openSidePanel,
     setSidebarOpen,
+    bioState: getBioState(),
+    launchBioAnalysis,
+    getPlateLayout,
+    setPlateLayout,
     history: {
       pushHistoryEntry,
       undoUniversal,
@@ -877,6 +901,7 @@ function bootstrap() {
   bindTransformEvents();
   bindQualityEvents();
   bindStatsEvents();
+  initBioAssays();
   initCharts();
   initComposer();
   initBrushing();
