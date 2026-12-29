@@ -298,6 +298,11 @@ def _build_strip(
             df_plot_idx = df_kept_idx
 
         plotted_rows = int(len(y_plot))
+        idx_vals = df_filtered.index.to_numpy()
+        plotted_row_ids = [
+            int(idx_vals[int(p)]) if isinstance(idx_vals[int(p)], (int, np.integer)) else int(p)
+            for p in df_plot_idx.tolist()
+        ]
         jitter = rng.uniform(-0.22, 0.22, size=plotted_rows)
         x_jittered = group_codes_plot.astype(np.float64) + jitter
         grp_hover_text = [group_labels_esc[int(c)] for c in group_codes_plot.tolist()]
@@ -318,6 +323,7 @@ def _build_strip(
                         "name": group_labels_esc[g_i],
                         "x": x_jittered[pos_arr].tolist(),
                         "y": y_plot[pos_arr].tolist(),
+                        "customdata": [plotted_row_ids[int(i)] for i in pos_arr.tolist()],
                         "text": [group_labels_esc[g_i]] * len(pos_arr),
                         "marker": {"color": grp_color, "size": 5, "opacity": 0.72},
                         "showlegend": False,
@@ -334,6 +340,7 @@ def _build_strip(
                     "name": color_esc,
                     "x": x_jittered.tolist(),
                     "y": y_plot.tolist(),
+                    "customdata": plotted_row_ids,
                     "text": grp_hover_text,
                     "marker": {
                         "color": _nullable_finite_float_list(c_arr),
@@ -390,6 +397,7 @@ def _build_strip(
                         "name": cg_esc,
                         "x": x_jittered[pos_arr].tolist(),
                         "y": y_plot[pos_arr].tolist(),
+                        "customdata": [plotted_row_ids[i] for i in pos],
                         "text": [grp_hover_text[i] for i in pos],
                         "marker": {"color": cg_color, "size": 5, "opacity": 0.75},
                         "hovertemplate": (

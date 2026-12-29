@@ -86,6 +86,46 @@ def _safe_inline_json(obj: Any) -> str:
     )
 
 
+def _strict_int(mapping: Mapping[str, Any], key: str, default: int, label: str) -> int:
+    if key not in mapping:
+        return default
+    val = mapping[key]
+    if isinstance(val, bool) or not isinstance(val, (int, np.integer)):
+        raise DashboardError(f"Invalid {label}: expected an integer, got {val!r}.")
+    return int(val)
+
+
+def _strict_float(mapping: Mapping[str, Any], key: str, default: float, label: str) -> float:
+    if key not in mapping:
+        return default
+    val = mapping[key]
+    if isinstance(val, bool) or not isinstance(val, (int, float, np.integer, np.floating)):
+        raise DashboardError(f"Invalid {label}: expected a finite number, got {val!r}.")
+    f = float(val)
+    if not math.isfinite(f):
+        raise DashboardError(f"Invalid {label}: must be finite, got {val!r}.")
+    return f
+
+
+def _validate_volcano_kpi_params(params: Any, wid: str) -> tuple[float, float, str]:
+    if params is None:
+        p_map: Mapping[str, Any] = {}
+    elif isinstance(params, Mapping):
+        p_map = params
+    else:
+        raise DashboardError(f"KPI widget {wid!r} 'params' must be a JSON object.")
+    fc_thr = _strict_float(p_map, "fc_threshold", 1.0, f"widget {wid!r} fc_threshold")
+    p_thr = _strict_float(p_map, "p_threshold", 0.05, f"widget {wid!r} p_threshold")
+    if fc_thr < 0.0:
+        raise DashboardError(f"Invalid widget {wid!r} fc_threshold {fc_thr}: must be >= 0.")
+    if p_thr <= 0.0 or p_thr > 1.0:
+        raise DashboardError(f"Invalid widget {wid!r} p_threshold {p_thr}: must be in (0, 1].")
+    raw_dir = p_map.get("direction", "all")
+    if not isinstance(raw_dir, str) or raw_dir.lower() not in ("all", "up", "down"):
+        raise DashboardError(f"Invalid volcano_hits direction {raw_dir!r}.")
+    return fc_thr, p_thr, raw_dir.lower()
+
+
 def _sanitize_json_strict(value: Any) -> Any:
     if value is None or isinstance(value, (bool, str, int)):
         return value
@@ -157,13 +197,13 @@ def validate_dashboard_spec(spec: Mapping[str, Any]) -> dict[str, Any]:
         ds_id = w.get("dataset_id")
         ds_id_str = str(ds_id) if isinstance(ds_id, str) and ds_id.strip() else None
 
-        raw_layout = w.get("layout") or {}
+        raw_layout = w.get("layout") if "layout" in w and w.get("layout") is not None else {}
         if not isinstance(raw_layout, Mapping):
             raise DashboardError(f"Widget {wid!r} 'layout' must be a JSON object.")
-        col_span = int(raw_layout.get("col_span", 6 if wtype != "kpi" else 3))
-        row_span = int(raw_layout.get("row_span", 1 if wtype == "kpi" else 2))
-        col_pos = int(raw_layout.get("col", 1))
-        row_pos = int(raw_layout.get("row", 1))
+        col_span = _strict_int(raw_layout, "col_span", 6 if wtype != "kpi" else 3, f"widget {wid!r} col_span")
+        row_span = _strict_int(raw_layout, "row_span", 1 if wtype == "kpi" else 2, f"widget {wid!r} row_span")
+        col_pos = _strict_int(raw_layout, "col", 1, f"widget {wid!r} col")
+        row_pos = _strict_int(raw_layout, "row", 1, f"widget {wid!r} row")
         if col_span not in ALLOWED_COL_SPANS:
             raise DashboardError(
                 f"Widget {wid!r} has invalid col_span {col_span}. Allowed: {sorted(ALLOWED_COL_SPANS)}."
@@ -175,9 +215,15 @@ def validate_dashboard_spec(spec: Mapping[str, Any]) -> dict[str, Any]:
         if col_pos < 1 or col_pos > DASHBOARD_GRID_COLUMNS or row_pos < 1:
             raise DashboardError(f"Widget {wid!r} has invalid grid position (col={col_pos}, row={row_pos}).")
 
-        raw_cfg = w.get("config") or {}
+        raw_cfg = w.get("config") if "config" in w and w.get("config") is not None else {}
         if not isinstance(raw_cfg, Mapping):
             raise DashboardError(f"Widget {wid!r} 'config' must be a JSON object.")
+        if wtype == "table_preview":
+            lim = _strict_int(raw_cfg, "limit", 25, f"widget {wid!r} table_preview limit")
+            if lim < 1 or lim > 200:
+                raise DashboardError(f"Widget {wid!r} table_preview limit {lim} out of range 1..200.")
+        elif wtype == "kpi" and str(raw_cfg.get("metric") or "row_count").strip() == "volcano_hits":
+            _validate_volcano_kpi_params(raw_cfg.get("params"), wid)
 
         validated_widgets.append(
             {
@@ -283,7 +329,10 @@ def evaluate_dashboard_kpis(
             )
 
         col = w.get("column")
-        params = w.get("params") or {}
+        raw_params = w.get("params") if "params" in w and w.get("params") is not None else {}
+        if not isinstance(raw_params, Mapping):
+            raise DashboardError(f"KPI widget {wid!r} 'params' must be a JSON object.")
+        params = raw_params
         raw_val: Optional[float | int] = None
         subtitle = ""
         warnings_list: list[str] = []
@@ -301,11 +350,7 @@ def evaluate_dashboard_kpis(
                 raise DashboardError(f"KPI widget {wid!r} (volcano_hits) requires a valid 'fc_col'.")
             if not isinstance(p_col, str) or p_col not in df_filtered.columns:
                 raise DashboardError(f"KPI widget {wid!r} (volcano_hits) requires a valid 'p_col'.")
-            fc_thr = float(params.get("fc_threshold", 1.0))
-            p_thr = float(params.get("p_threshold", 0.05))
-            direction = str(params.get("direction", "all")).lower()
-            if direction not in ("all", "up", "down"):
-                raise DashboardError(f"Invalid volcano_hits direction {direction!r}.")
+            fc_thr, p_thr, direction = _validate_volcano_kpi_params(params, wid)
 
             fc_arr = df_filtered[fc_col].to_numpy(dtype=np.float64, na_value=np.nan)
             p_arr = df_filtered[p_col].to_numpy(dtype=np.float64, na_value=np.nan)
@@ -345,28 +390,38 @@ def evaluate_dashboard_kpis(
                 if len(fin) == 0:
                     raw_val = None
                     warnings_list.append(f"Column '{col}' has no finite values in active slice.")
-                elif metric == "mean":
-                    val = float(np.mean(fin))
-                    raw_val = val if math.isfinite(val) else None
-                elif metric == "median":
-                    val = float(np.median(fin))
-                    raw_val = val if math.isfinite(val) else None
-                elif metric == "sd":
-                    if len(fin) < 2:
-                        raw_val = None
-                        warnings_list.append(f"SD requires >= 2 finite values in '{col}'.")
-                    else:
-                        val = float(np.std(fin, ddof=1))
-                        raw_val = val if math.isfinite(val) else None
-                elif metric == "min":
-                    val = float(np.min(fin))
-                    raw_val = val if math.isfinite(val) else None
-                elif metric == "max":
-                    val = float(np.max(fin))
-                    raw_val = val if math.isfinite(val) else None
-                elif metric == "sum":
-                    val = float(np.sum(fin))
-                    raw_val = val if math.isfinite(val) else None
+                else:
+                    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+                        if metric == "mean":
+                            val = float(np.mean(fin))
+                            if not math.isfinite(val):
+                                scale = float(np.max(np.abs(fin)))
+                                if scale > 0.0 and math.isfinite(scale):
+                                    val = float(np.mean(fin / scale)) * scale
+                            raw_val = val if math.isfinite(val) else None
+                        elif metric == "median":
+                            val = float(np.median(fin))
+                            raw_val = val if math.isfinite(val) else None
+                        elif metric == "sd":
+                            if len(fin) < 2:
+                                raw_val = None
+                                warnings_list.append(f"SD requires >= 2 finite values in '{col}'.")
+                            else:
+                                val = float(np.std(fin, ddof=1))
+                                if not math.isfinite(val):
+                                    scale = float(np.max(np.abs(fin)))
+                                    if scale > 0.0 and math.isfinite(scale):
+                                        val = float(np.std(fin / scale, ddof=1)) * scale
+                                raw_val = val if math.isfinite(val) else None
+                        elif metric == "min":
+                            val = float(np.min(fin))
+                            raw_val = val if math.isfinite(val) else None
+                        elif metric == "max":
+                            val = float(np.max(fin))
+                            raw_val = val if math.isfinite(val) else None
+                        elif metric == "sum":
+                            val = float(np.sum(fin))
+                            raw_val = val if math.isfinite(val) else None
                 subtitle = f"{metric} of '{col}' (n={len(fin):,})"
 
         results.append(
@@ -614,6 +669,55 @@ _DASHBOARD_TABLE_RUNTIME_JS = """
 """.strip()
 
 
+def _resolve_plotly_js_source(plotly_js_text: Optional[str] = None) -> Optional[str]:
+    """Locate vendored local plotly-2.35.2.min.js (supports server, Pyodide FS, or explicit text)."""
+    if isinstance(plotly_js_text, str) and plotly_js_text.strip():
+        return plotly_js_text
+    candidates = (
+        VENDORED_PLOTLY_PATH,
+        Path("/datalens/frontend/vendor/plotly-2.35.2.min.js"),
+        Path.cwd() / "frontend" / "vendor" / "plotly-2.35.2.min.js",
+    )
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                return cand.read_text(encoding="utf-8")
+        except OSError:
+            continue
+    return None
+
+
+_OFFLINE_SVG_FALLBACK_PLOT_JS: str = (
+    "(function(){"
+    "window._dlRenderFallbackPlot=function(host,pl){"
+    "var traces=Array.isArray(pl&&pl.traces)?pl.traces:[];"
+    "var xs=[],ys=[];"
+    "for(var i=0;i<traces.length;i++){var t=traces[i]||{};"
+    "var tx=Array.isArray(t.x)?t.x:[];var ty=Array.isArray(t.y)?t.y:[];"
+    "for(var j=0;j<Math.min(tx.length,ty.length);j++){var xv=Number(tx[j]),yv=Number(ty[j]);"
+    "if(isFinite(xv)&&isFinite(yv)){xs.push(xv);ys.push(yv);}}}"
+    "var W=560,H=300,P=42;var cv=document.createElement('canvas');cv.width=W;cv.height=H;"
+    "cv.style.width='100%';cv.style.height='auto';cv.style.display='block';"
+    "var ctx=cv.getContext('2d');if(!ctx){host.textContent='Offline plot preview.';return;}"
+    "ctx.fillStyle='#FFFFFF';ctx.fillRect(0,0,W,H);"
+    "if(!xs.length){ctx.fillStyle='#64748B';ctx.font='12px sans-serif';ctx.textAlign='center';"
+    "ctx.fillText('Offline interactive plot fallback.',W/2,H/2);host.replaceChildren(cv);return;}"
+    "var xMin=Math.min.apply(null,xs),xMax=Math.max.apply(null,xs),yMin=Math.min.apply(null,ys),yMax=Math.max.apply(null,ys);"
+    "if(xMax===xMin){xMin-=1;xMax+=1;}if(yMax===yMin){yMin-=1;yMax+=1;}"
+    "ctx.strokeStyle='#94A3B8';ctx.lineWidth=1;ctx.beginPath();"
+    "ctx.moveTo(P,16);ctx.lineTo(P,H-P);ctx.lineTo(W-16,H-P);ctx.stroke();"
+    "var pal=['#0072B2','#D55E00','#009E73','#CC79A7','#E69F00','#56B4E9'];"
+    "for(var ti=0;ti<traces.length;ti++){var tr=traces[ti]||{};var tx2=Array.isArray(tr.x)?tr.x:[];var ty2=Array.isArray(tr.y)?tr.y:[];"
+    "var col=(tr.marker&&typeof tr.marker.color==='string')?tr.marker.color:pal[ti%pal.length];"
+    "ctx.fillStyle=col;ctx.globalAlpha=0.85;"
+    "for(var pi=0;pi<Math.min(tx2.length,ty2.length);pi++){var vx=Number(tx2[pi]),vy=Number(ty2[pi]);"
+    "if(!isFinite(vx)||!isFinite(vy))continue;"
+    "var cx=P+((vx-xMin)/(xMax-xMin))*(W-P-16);var cy=(H-P)-((vy-yMin)/(yMax-yMin))*(H-P-16);"
+    "ctx.beginPath();ctx.arc(cx,cy,3.5,0,Math.PI*2);ctx.fill();}}"
+    "ctx.globalAlpha=1;host.replaceChildren(cv);};})();"
+)
+
+
 def build_dashboard_html(
     dashboard_spec: Mapping[str, Any],
     *,
@@ -622,6 +726,7 @@ def build_dashboard_html(
     filter_state: Optional[FilterState] = None,
     interactive_plotly: bool = False,
     title: Optional[str] = None,
+    plotly_js_text: Optional[str] = None,
 ) -> str:
     """Build a 100% self-contained, zero-external-URL, XSS-safe offline HTML5 Interactive Dashboard."""
     from backend.reports import (
@@ -688,7 +793,7 @@ def build_dashboard_html(
                 t_cols = [str(c) for c in (t_prev.get("columns") or [])]
                 t_rows = t_prev.get("rows") or []
             elif df_filtered is not None:
-                limit = min(200, max(1, int(cfg.get("limit", 25))))
+                limit = min(200, max(1, _strict_int(cfg, "limit", 25, f"widget {wid!r} table_preview limit")))
                 sel_cols = cfg.get("columns")
                 cols_use = (
                     [c for c in sel_cols if c in df_filtered.columns]
@@ -755,25 +860,36 @@ def build_dashboard_html(
 
     plotly_scripts_html = ""
     if interactive_plotly and plotly_mounts:
-        if not VENDORED_PLOTLY_PATH.is_file():
-            raise DashboardError(
-                "Vendored Plotly library (frontend/vendor/plotly-2.35.2.min.js) was not found for interactive export."
-            )
-        plotly_js = VENDORED_PLOTLY_PATH.read_text(encoding="utf-8").replace("</script", "<\\/script")
+        raw_plotly_js = _resolve_plotly_js_source(plotly_js_text)
         mount_json = _safe_inline_json([{"id": mid, "payload": pl} for mid, pl in plotly_mounts])
-        mount_runner = (
-            "(function(){var items="
-            + mount_json
-            + ";if(!window.Plotly)return;for(var i=0;i<items.length;i++){"
-            "var el=document.getElementById(items[i].id);if(!el)continue;"
-            "var pl=items[i].payload||{};var lay=pl.layout||{};lay.autosize=true;"
-            "window.Plotly.newPlot(el,pl.traces||[],lay,{responsive:true,displaylogo:false});"
-            "}})();"
-        )
-        plotly_scripts_html = (
-            f"<script>\n{plotly_js}\n</script>\n"
-            f"<script>\n{mount_runner}\n</script>\n"
-        )
+        if raw_plotly_js is not None:
+            plotly_js = raw_plotly_js.replace("</script", "<\\/script")
+            mount_runner = (
+                "(function(){var items="
+                + mount_json
+                + ";if(!window.Plotly)return;for(var i=0;i<items.length;i++){"
+                "var el=document.getElementById(items[i].id);if(!el)continue;"
+                "var pl=items[i].payload||{};var lay=pl.layout||{};lay.autosize=true;"
+                "window.Plotly.newPlot(el,pl.traces||[],lay,{responsive:true,displaylogo:false});"
+                "}})();"
+            )
+            plotly_scripts_html = (
+                f"<script>\n{plotly_js}\n</script>\n"
+                f"<script>\n{mount_runner}\n</script>\n"
+            )
+        else:
+            fallback_runner = (
+                "(function(){var items="
+                + mount_json
+                + ";if(!window._dlRenderFallbackPlot)return;for(var i=0;i<items.length;i++){"
+                "var el=document.getElementById(items[i].id);if(!el)continue;"
+                "window._dlRenderFallbackPlot(el,items[i].payload||{});"
+                "}})();"
+            )
+            plotly_scripts_html = (
+                f"<script>\n{_OFFLINE_SVG_FALLBACK_PLOT_JS}\n</script>\n"
+                f"<script>\n{fallback_runner}\n</script>\n"
+            )
 
     table_script_html = (
         f"<script>\n{_DASHBOARD_TABLE_RUNTIME_JS}\n</script>\n"
@@ -846,18 +962,51 @@ def generate_dashboard_python_script(
             stored.original_df.copy(deep=False),
             type_overrides=orig_ov or None,
         )
-        load_lines, load_imps = _render_load_single_source(
-            target_var="df",
-            filename=stored.filename,
-            source_format=stored.source_format,
-            encoding=stored.encoding,
-            delimiter=stored.delimiter,
-            sheet_name=stored.sheet_name,
-            numeric_columns=orig_nums,
-            type_overrides=orig_ov,
-            need_str_helper=need_str_helper,
-        )
-        extra_imports.update(load_imps)
+        stored_skip = int(getattr(stored, "skip_rows", 0) or 0)
+        stored_anchor = getattr(stored, "header_anchor", None)
+        if stored_skip > 0 or stored_anchor:
+            from backend.workflow_router_specs import render_v3_ingest_header_skip_lines
+
+            if stored.source_format.endswith(".gz"):
+                extra_imports.add("gzip")
+            load_lines = render_v3_ingest_header_skip_lines(
+                stored.filename,
+                stored.source_format,
+                stored.encoding,
+                stored.delimiter,
+                skip_rows=stored_skip,
+                header_anchor=stored_anchor,
+                sheet_name=stored.sheet_name,
+                target_var="df",
+            )
+            num_cols_list = [str(c) for c in orig_nums]
+            if num_cols_list:
+                load_lines.append(f"for _col in {num_cols_list!r}:")
+                load_lines.append("    if _col in df.columns:")
+                load_lines.append("        df[_col] = pd.to_numeric(df[_col], errors='coerce')")
+            if orig_ov:
+                for col_name, target_type in orig_ov.items():
+                    if target_type == "numeric":
+                        load_lines.append(f"df[{col_name!r}] = pd.to_numeric(df[{col_name!r}], errors='coerce')")
+                    else:
+                        need_str_helper[0] = True
+                        load_lines.append(
+                            f"df[{col_name!r}] = _numeric_to_clean_str(df[{col_name!r}]) "
+                            f"if pd.api.types.is_numeric_dtype(df[{col_name!r}].dtype) else df[{col_name!r}].astype('str')"
+                        )
+        else:
+            load_lines, load_imps = _render_load_single_source(
+                target_var="df",
+                filename=stored.filename,
+                source_format=stored.source_format,
+                encoding=stored.encoding,
+                delimiter=stored.delimiter,
+                sheet_name=stored.sheet_name,
+                numeric_columns=orig_nums,
+                type_overrides=orig_ov,
+                need_str_helper=need_str_helper,
+            )
+            extra_imports.update(load_imps)
 
     transform_lines: list[str] = []
     if active_steps:
@@ -890,9 +1039,6 @@ def generate_dashboard_python_script(
             )
 
     filter_lines = _render_filter_search_sort_lines(stored.column_types, fs, df_var="df")
-    row_idx = getattr(fs, "row_indices", None)
-    if row_idx is not None:
-        filter_lines.insert(-1, f"df_filtered = df_filtered.loc[df_filtered.index.isin({list(row_idx)!r})].copy()")
 
     widget_lines: list[str] = [
         "# Dashboard Widget Computations",
@@ -923,12 +1069,10 @@ def generate_dashboard_python_script(
                     f"dashboard_kpis[{wid!r}] = int(df_filtered[{col!r}].nunique(dropna=True))"
                 )
             elif metric == "volcano_hits":
-                p = cfg.get("params") or {}
+                p = cfg.get("params") if isinstance(cfg.get("params"), Mapping) else {}
                 fc_c = p.get("fc_col") or p.get("x") or col
                 p_c = p.get("p_col") or p.get("y")
-                fc_t = float(p.get("fc_threshold", 1.0))
-                p_t = float(p.get("p_threshold", 0.05))
-                direction = str(p.get("direction", "all")).lower()
+                fc_t, p_t, direction = _validate_volcano_kpi_params(cfg.get("params"), wid)
                 widget_lines.extend(
                     [
                         f"_fc = df_filtered[{fc_c!r}].to_numpy(dtype=np.float64, na_value=np.nan)",
@@ -974,7 +1118,7 @@ def generate_dashboard_python_script(
             widget_lines.append(plot_snippet.rstrip())
             widget_lines.append(f"if _HAS_PLOTLY: dashboard_figures[{wid!r}] = fig")
         elif wtype == "table_preview":
-            lim = int(cfg.get("limit", 25))
+            lim = _strict_int(cfg, "limit", 25, f"widget {wid!r} table_preview limit")
             widget_lines.append(f"print(df_filtered.head({lim!r}).to_string(index=False))")
 
     setup_lines: list[str] = [

@@ -30,6 +30,7 @@ from backend.plots.common import (
     PlotError,
     _ERROR_BAR_LABELS,
     _ERROR_BAR_SHORT,
+    _MARKER_SYMBOLS,
     _VALID_SCALES,
     _apply_axis_scale,
     _build_axis_style,
@@ -62,6 +63,70 @@ from backend.plots.common import (
 # Upgraded v1 Chart Builders (100% backward compatible when new params omitted)
 # ---------------------------------------------------------------------------
 
+_SCATTER_MAX_SHAPES: int = 10
+_SCATTER_SIZE_MIN_PX: float = 5.0
+_SCATTER_SIZE_MAX_PX: float = 22.0
+_SCATTER_SIZE_CONST_PX: float = 10.0
+
+
+def _extract_canonical_row_indices(
+    df_filtered: pd.DataFrame, pos_indices: np.ndarray
+) -> list[int]:
+    """Return canonical stored.df integer row indices for 0-based positional indices."""
+    idx_vals = df_filtered.index.to_numpy()
+    out: list[int] = []
+    for pos in pos_indices.tolist():
+        raw = idx_vals[int(pos)]
+        if isinstance(raw, (int, np.integer)):
+            out.append(int(raw))
+        else:
+            out.append(int(pos))
+    return out
+
+
+def _compute_scatter_marker_sizes(
+    df_filtered: pd.DataFrame,
+    size_col: str,
+    plotted_df_idx: np.ndarray,
+    warnings_list: list[str],
+) -> tuple[list[float], dict[str, Any]]:
+    """Linearly scale numeric size column into [5, 22] px with overflow & missing guards."""
+    raw = _to_float64_array(df_filtered[size_col].iloc[plotted_df_idx])
+    fin_mask = np.isfinite(raw)
+    missing_cnt = int(len(raw) - int(fin_mask.sum()))
+    if missing_cnt > 0:
+        warnings_list.append(
+            f"Size column '{size_col}' has {missing_cnt:,} missing or non-finite value(s) "
+            f"among plotted points; rendered at minimum marker size ({int(_SCATTER_SIZE_MIN_PX)} px)."
+        )
+    if not bool(fin_mask.any()):
+        return (
+            [_SCATTER_SIZE_MIN_PX] * len(raw),
+            {"column": size_col, "min": None, "max": None, "px_range": [_SCATTER_SIZE_MIN_PX, _SCATTER_SIZE_MAX_PX]},
+        )
+
+    fin_vals = raw[fin_mask]
+    s_min = float(np.min(fin_vals))
+    s_max = float(np.max(fin_vals))
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        half_span = (s_max * 0.5) - (s_min * 0.5)
+        if not math.isfinite(half_span) or half_span <= 0.0:
+            sizes = np.where(fin_mask, _SCATTER_SIZE_CONST_PX, _SCATTER_SIZE_MIN_PX)
+        else:
+            norm = ((raw * 0.5) - (s_min * 0.5)) / half_span
+            norm = np.clip(np.where(fin_mask, norm, 0.0), 0.0, 1.0)
+            sizes = _SCATTER_SIZE_MIN_PX + norm * (_SCATTER_SIZE_MAX_PX - _SCATTER_SIZE_MIN_PX)
+            sizes = np.where(fin_mask, sizes, _SCATTER_SIZE_MIN_PX)
+    return (
+        [round(float(v), 2) for v in sizes.tolist()],
+        {
+            "column": size_col,
+            "min": _finite_float_or_none(s_min),
+            "max": _finite_float_or_none(s_max),
+            "px_range": [_SCATTER_SIZE_MIN_PX, _SCATTER_SIZE_MAX_PX],
+        },
+    )
+
 
 def _build_scatter(
     df_filtered: pd.DataFrame,
@@ -70,7 +135,7 @@ def _build_scatter(
     pub_mode: bool,
     palette: Optional[str] = None,
 ) -> PlotResponse:
-    """Build scatter / volcano plot specification with log transforms, OLS regression, and smart downsampling."""
+    """Build scatter plot with log transforms, OLS regression, M4 size/shape, and M3 customdata row_indices."""
     x_col = _require_column(df_filtered, column_types, params.get("x"), "x", frozenset({"numeric"}))
     y_col = _require_column(df_filtered, column_types, params.get("y"), "y", frozenset({"numeric"}))
 
@@ -82,6 +147,16 @@ def _build_scatter(
         raise PlotError(f"Invalid y_scale {y_scale!r}. Allowed: 'linear', 'log10', 'neg_log10'.")
 
     color_col = _optional_column(df_filtered, column_types, params.get("color"), "color")
+    size_col = _optional_column(
+        df_filtered, column_types, params.get("size"), "size", frozenset({"numeric"})
+    )
+    shape_col = _optional_column(
+        df_filtered,
+        column_types,
+        params.get("shape"),
+        "shape",
+        frozenset({"categorical", "text"}),
+    )
     hover_col = _optional_column(df_filtered, column_types, params.get("hover_label"), "hover_label")
     regression = _parse_strict_bool(params, "regression", False)
 
@@ -133,9 +208,49 @@ def _build_scatter(
         plotted_df_idx = valid_idx
 
     plotted_rows = int(len(plotted_df_idx))
+    plotted_row_ids = _extract_canonical_row_indices(df_filtered, plotted_df_idx)
     trace_type = "scattergl" if plotted_rows > SCATTER_GL_THRESHOLD else "scatter"
     marker_size = 5 if plotted_rows > SCATTER_GL_THRESHOLD else 6
     marker_opacity = 0.72 if plotted_rows > 1_000 else 0.85
+
+    size_values: Optional[list[float]] = None
+    size_meta: Optional[dict[str, Any]] = None
+    size_col_esc: Optional[str] = None
+    if size_col is not None and plotted_rows > 0:
+        size_col_esc = escape_plotly_text(size_col)
+        size_values, size_meta = _compute_scatter_marker_sizes(
+            df_filtered, size_col, plotted_df_idx, warnings_list
+        )
+
+    shape_labels: Optional[list[str]] = None
+    shape_map: dict[str, str] = {}
+    ordered_shapes: list[str] = []
+    shape_col_esc: Optional[str] = None
+    if shape_col is not None and plotted_rows > 0:
+        shape_col_esc = escape_plotly_text(shape_col)
+        raw_s = df_filtered[shape_col].iloc[plotted_df_idx].fillna("(Missing)").astype(str).tolist()
+        vc_s = pd.Series(raw_s, dtype="object").value_counts()
+        uniq_s = list(vc_s.index)
+        if len(uniq_s) > _SCATTER_MAX_SHAPES:
+            top_s = uniq_s[:_SCATTER_MAX_SHAPES]
+            top_s_set = set(top_s)
+            collapsed_s = len(uniq_s) - _SCATTER_MAX_SHAPES
+            warnings_list.append(
+                f"Shape column '{shape_col}' has {len(uniq_s):,} groups; "
+                f"showing top {_SCATTER_MAX_SHAPES} and collapsing {collapsed_s:,} into 'Other'."
+            )
+            shape_labels = [v if v in top_s_set else "Other" for v in raw_s]
+            ordered_shapes = list(top_s) + (["Other"] if "Other" not in top_s_set else [])
+        else:
+            shape_labels = raw_s
+            ordered_shapes = uniq_s
+        sym_idx = 0
+        for grp in ordered_shapes:
+            if grp == "Other":
+                shape_map[grp] = "circle-open"
+            else:
+                shape_map[grp] = _MARKER_SYMBOLS[sym_idx % len(_MARKER_SYMBOLS)]
+                sym_idx += 1
 
     hover_texts: Optional[list[str]] = None
     hover_col_esc: Optional[str] = None
@@ -143,6 +258,13 @@ def _build_scatter(
         hover_col_esc = escape_plotly_text(hover_col)
         hover_raw = df_filtered[hover_col].iloc[plotted_df_idx].tolist()
         hover_texts = [_format_hover_value(v) for v in hover_raw]
+
+    def _marker_size_for(pos: Optional[list[int]] = None, base_size: int = marker_size) -> Any:
+        if size_values is None:
+            return base_size
+        if pos is None:
+            return size_values
+        return [size_values[i] for i in pos]
 
     traces: list[dict[str, Any]] = []
     annotations: list[dict[str, Any]] = []
@@ -152,21 +274,24 @@ def _build_scatter(
 
     if plotted_rows == 0:
         warnings_list.append("No valid rows available to plot.")
-    elif color_col is None:
+    elif color_col is None and shape_labels is None:
         hover_parts: list[str] = []
         if hover_col_esc is not None:
             hover_parts.append(f"<b>{hover_col_esc}:</b> %{{text}}")
         hover_parts.append(f"{x_title_esc}: %{{x}}")
         hover_parts.append(f"{y_title_esc}: %{{y}}")
+        if size_col_esc is not None:
+            hover_parts.append(f"{size_col_esc}: %{{marker.size:.1f}} px")
         trace: dict[str, Any] = {
             "type": trace_type,
             "mode": "markers",
             "name": y_title_esc,
             "x": x_plot.tolist(),
             "y": y_plot.tolist(),
+            "customdata": plotted_row_ids,
             "marker": {
                 "color": theme["primary"],
-                "size": marker_size,
+                "size": _marker_size_for(None, marker_size),
                 "opacity": marker_opacity,
             },
             "hovertemplate": "<br>".join(hover_parts) + "<extra></extra>",
@@ -174,43 +299,136 @@ def _build_scatter(
         if hover_texts is not None:
             trace["text"] = hover_texts
         traces.append(trace)
+    elif color_col is None and shape_labels is not None:
+        s_buckets: dict[str, list[int]] = {s: [] for s in ordered_shapes}
+        for i, s_grp in enumerate(shape_labels):
+            s_buckets[s_grp].append(i)
+        for s_grp in ordered_shapes:
+            pos = s_buckets[s_grp]
+            if not pos:
+                continue
+            pos_arr = np.asarray(pos, dtype=np.intp)
+            s_esc = escape_plotly_text(s_grp)
+            hover_parts = []
+            if hover_col_esc is not None:
+                hover_parts.append(f"<b>{hover_col_esc}:</b> %{{text}}")
+            hover_parts.append(f"{shape_col_esc}: {s_esc}")
+            hover_parts.append(f"{x_title_esc}: %{{x}}")
+            hover_parts.append(f"{y_title_esc}: %{{y}}")
+            if size_col_esc is not None:
+                hover_parts.append(f"{size_col_esc}: %{{marker.size:.1f}} px")
+            trace = {
+                "type": trace_type,
+                "mode": "markers",
+                "name": s_esc,
+                "x": x_plot[pos_arr].tolist(),
+                "y": y_plot[pos_arr].tolist(),
+                "customdata": [plotted_row_ids[i] for i in pos],
+                "marker": {
+                    "color": theme["primary"],
+                    "symbol": shape_map[s_grp],
+                    "size": _marker_size_for(pos, marker_size + 1),
+                    "opacity": marker_opacity,
+                },
+                "hovertemplate": "<br>".join(hover_parts) + "<extra></extra>",
+            }
+            if hover_texts is not None:
+                trace["text"] = [hover_texts[i] for i in pos]
+            traces.append(trace)
     elif column_types[color_col] == "numeric":
         color_esc = escape_plotly_text(color_col)
         c_arr = _to_float64_array(df_filtered[color_col].iloc[plotted_df_idx])
         c_values = _nullable_finite_float_list(c_arr)
+        fin_c = c_arr[np.isfinite(c_arr)]
+        cmin = float(np.min(fin_c)) if len(fin_c) > 0 else None
+        cmax = float(np.max(fin_c)) if len(fin_c) > 0 else None
 
-        hover_parts = []
-        if hover_col_esc is not None:
-            hover_parts.append(f"<b>{hover_col_esc}:</b> %{{text}}")
-        hover_parts.append(f"{x_title_esc}: %{{x}}")
-        hover_parts.append(f"{y_title_esc}: %{{y}}")
-        hover_parts.append(f"{color_esc}: %{{marker.color}}")
+        if shape_labels is None:
+            hover_parts = []
+            if hover_col_esc is not None:
+                hover_parts.append(f"<b>{hover_col_esc}:</b> %{{text}}")
+            hover_parts.append(f"{x_title_esc}: %{{x}}")
+            hover_parts.append(f"{y_title_esc}: %{{y}}")
+            hover_parts.append(f"{color_esc}: %{{marker.color}}")
+            if size_col_esc is not None:
+                hover_parts.append(f"{size_col_esc}: %{{marker.size:.1f}} px")
 
-        trace = {
-            "type": trace_type,
-            "mode": "markers",
-            "name": color_esc,
-            "x": x_plot.tolist(),
-            "y": y_plot.tolist(),
-            "marker": {
-                "color": c_values,
-                "colorscale": theme["continuous_colorscale"],
-                "showscale": True,
-                "colorbar": {
-                    "title": {
-                        "text": color_esc,
-                        "font": {"color": theme["font_color"]},
+            trace = {
+                "type": trace_type,
+                "mode": "markers",
+                "name": color_esc,
+                "x": x_plot.tolist(),
+                "y": y_plot.tolist(),
+                "customdata": plotted_row_ids,
+                "marker": {
+                    "color": c_values,
+                    "colorscale": theme["continuous_colorscale"],
+                    "showscale": True,
+                    "colorbar": {
+                        "title": {
+                            "text": color_esc,
+                            "font": {"color": theme["font_color"]},
+                        },
+                        "tickfont": {"color": theme["tick_color"]},
                     },
-                    "tickfont": {"color": theme["tick_color"]},
+                    "size": _marker_size_for(None, marker_size),
+                    "opacity": marker_opacity,
                 },
-                "size": marker_size,
-                "opacity": marker_opacity,
-            },
-            "hovertemplate": "<br>".join(hover_parts) + "<extra></extra>",
-        }
-        if hover_texts is not None:
-            trace["text"] = hover_texts
-        traces.append(trace)
+                "hovertemplate": "<br>".join(hover_parts) + "<extra></extra>",
+            }
+            if hover_texts is not None:
+                trace["text"] = hover_texts
+            traces.append(trace)
+        else:
+            s_buckets = {s: [] for s in ordered_shapes}
+            for i, s_grp in enumerate(shape_labels):
+                s_buckets[s_grp].append(i)
+            first_bar = True
+            for s_grp in ordered_shapes:
+                pos = s_buckets[s_grp]
+                if not pos:
+                    continue
+                pos_arr = np.asarray(pos, dtype=np.intp)
+                s_esc = escape_plotly_text(s_grp)
+                hover_parts = []
+                if hover_col_esc is not None:
+                    hover_parts.append(f"<b>{hover_col_esc}:</b> %{{text}}")
+                hover_parts.append(f"{shape_col_esc}: {s_esc}")
+                hover_parts.append(f"{x_title_esc}: %{{x}}")
+                hover_parts.append(f"{y_title_esc}: %{{y}}")
+                hover_parts.append(f"{color_esc}: %{{marker.color}}")
+                if size_col_esc is not None:
+                    hover_parts.append(f"{size_col_esc}: %{{marker.size:.1f}} px")
+                marker_spec: dict[str, Any] = {
+                    "color": [c_values[i] for i in pos],
+                    "colorscale": theme["continuous_colorscale"],
+                    "showscale": first_bar,
+                    "symbol": shape_map[s_grp],
+                    "size": _marker_size_for(pos, marker_size + 1),
+                    "opacity": marker_opacity,
+                }
+                if cmin is not None and cmax is not None:
+                    marker_spec["cmin"] = cmin
+                    marker_spec["cmax"] = cmax
+                if first_bar:
+                    marker_spec["colorbar"] = {
+                        "title": {"text": color_esc, "font": {"color": theme["font_color"]}},
+                        "tickfont": {"color": theme["tick_color"]},
+                    }
+                    first_bar = False
+                trace = {
+                    "type": trace_type,
+                    "mode": "markers",
+                    "name": s_esc,
+                    "x": x_plot[pos_arr].tolist(),
+                    "y": y_plot[pos_arr].tolist(),
+                    "customdata": [plotted_row_ids[i] for i in pos],
+                    "marker": marker_spec,
+                    "hovertemplate": "<br>".join(hover_parts) + "<extra></extra>",
+                }
+                if hover_texts is not None:
+                    trace["text"] = [hover_texts[i] for i in pos]
+                traces.append(trace)
     else:
         # Categorical or text coloring: keep top 20 most frequent groups, collapse rest into "Other".
         color_esc = escape_plotly_text(color_col)
@@ -238,49 +456,93 @@ def _build_scatter(
             ordered_groups = unique_groups
 
         ordered_cat_groups = ordered_groups
-        positions_by_group: dict[str, list[int]] = {grp: [] for grp in ordered_groups}
-        for idx, grp in enumerate(mapped_labels):
-            positions_by_group[grp].append(idx)
-
         cat_palette = theme["palette"]
         palette_idx = 0
         for grp in ordered_groups:
-            pos = positions_by_group[grp]
-            if not pos:
-                continue
-            pos_arr = np.asarray(pos, dtype=np.intp)
-            grp_esc = escape_plotly_text(grp)
-
             if grp == "Other":
-                grp_color = theme["other_color"]
+                group_color_map[grp] = theme["other_color"]
             else:
-                grp_color = cat_palette[palette_idx % len(cat_palette)]
+                group_color_map[grp] = cat_palette[palette_idx % len(cat_palette)]
                 palette_idx += 1
-            group_color_map[grp] = grp_color
 
-            hover_parts = []
-            if hover_col_esc is not None:
-                hover_parts.append(f"<b>{hover_col_esc}:</b> %{{text}}")
-            hover_parts.append(f"{color_esc}: {grp_esc}")
-            hover_parts.append(f"{x_title_esc}: %{{x}}")
-            hover_parts.append(f"{y_title_esc}: %{{y}}")
+        if shape_labels is None:
+            positions_by_group: dict[str, list[int]] = {grp: [] for grp in ordered_groups}
+            for idx, grp in enumerate(mapped_labels):
+                positions_by_group[grp].append(idx)
 
-            trace = {
-                "type": trace_type,
-                "mode": "markers",
-                "name": grp_esc,
-                "x": x_plot[pos_arr].tolist(),
-                "y": y_plot[pos_arr].tolist(),
-                "marker": {
-                    "color": grp_color,
-                    "size": marker_size,
-                    "opacity": marker_opacity,
-                },
-                "hovertemplate": "<br>".join(hover_parts) + "<extra></extra>",
-            }
-            if hover_texts is not None:
-                trace["text"] = [hover_texts[i] for i in pos]
-            traces.append(trace)
+            for grp in ordered_groups:
+                pos = positions_by_group[grp]
+                if not pos:
+                    continue
+                pos_arr = np.asarray(pos, dtype=np.intp)
+                grp_esc = escape_plotly_text(grp)
+                grp_color = group_color_map[grp]
+
+                hover_parts = []
+                if hover_col_esc is not None:
+                    hover_parts.append(f"<b>{hover_col_esc}:</b> %{{text}}")
+                hover_parts.append(f"{color_esc}: {grp_esc}")
+                hover_parts.append(f"{x_title_esc}: %{{x}}")
+                hover_parts.append(f"{y_title_esc}: %{{y}}")
+                if size_col_esc is not None:
+                    hover_parts.append(f"{size_col_esc}: %{{marker.size:.1f}} px")
+
+                trace = {
+                    "type": trace_type,
+                    "mode": "markers",
+                    "name": grp_esc,
+                    "x": x_plot[pos_arr].tolist(),
+                    "y": y_plot[pos_arr].tolist(),
+                    "customdata": [plotted_row_ids[i] for i in pos],
+                    "marker": {
+                        "color": grp_color,
+                        "size": _marker_size_for(pos, marker_size),
+                        "opacity": marker_opacity,
+                    },
+                    "hovertemplate": "<br>".join(hover_parts) + "<extra></extra>",
+                }
+                if hover_texts is not None:
+                    trace["text"] = [hover_texts[i] for i in pos]
+                traces.append(trace)
+        else:
+            pair_buckets: dict[tuple[str, str], list[int]] = {}
+            for idx, pair in enumerate(zip(mapped_labels, shape_labels)):
+                pair_buckets.setdefault(pair, []).append(idx)
+            for grp in ordered_groups:
+                for s_grp in ordered_shapes:
+                    pos = pair_buckets.get((grp, s_grp))
+                    if not pos:
+                        continue
+                    pos_arr = np.asarray(pos, dtype=np.intp)
+                    grp_esc = escape_plotly_text(grp)
+                    s_esc = escape_plotly_text(s_grp)
+                    hover_parts = []
+                    if hover_col_esc is not None:
+                        hover_parts.append(f"<b>{hover_col_esc}:</b> %{{text}}")
+                    hover_parts.append(f"{color_esc}: {grp_esc}")
+                    hover_parts.append(f"{shape_col_esc}: {s_esc}")
+                    hover_parts.append(f"{x_title_esc}: %{{x}}")
+                    hover_parts.append(f"{y_title_esc}: %{{y}}")
+                    if size_col_esc is not None:
+                        hover_parts.append(f"{size_col_esc}: %{{marker.size:.1f}} px")
+                    trace = {
+                        "type": trace_type,
+                        "mode": "markers",
+                        "name": f"{grp_esc} / {s_esc}",
+                        "x": x_plot[pos_arr].tolist(),
+                        "y": y_plot[pos_arr].tolist(),
+                        "customdata": [plotted_row_ids[i] for i in pos],
+                        "marker": {
+                            "color": group_color_map[grp],
+                            "symbol": shape_map[s_grp],
+                            "size": _marker_size_for(pos, marker_size + 1),
+                            "opacity": marker_opacity,
+                        },
+                        "hovertemplate": "<br>".join(hover_parts) + "<extra></extra>",
+                    }
+                    if hover_texts is not None:
+                        trace["text"] = [hover_texts[i] for i in pos]
+                    traces.append(trace)
 
     # Optional OLS Regression Line(s) (B30) — computed on all valid_idx before downsampling
     if regression and valid_rows > 0:
@@ -395,6 +657,10 @@ def _build_scatter(
         "plotted_rows": plotted_rows,
         "downsampled": downsampled,
     }
+    if size_meta is not None:
+        counts["size"] = size_meta
+    if shape_col is not None:
+        counts["shape"] = {"column": shape_col, "groups": ordered_shapes}
     if regression:
         counts["regression"] = regression_results
 

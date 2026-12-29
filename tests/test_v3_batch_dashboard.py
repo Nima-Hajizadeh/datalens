@@ -740,3 +740,212 @@ class TestWorkflowRouterSpecsDispatcher:
         st400, _ = _call("POST", "/api/batch/sessions", {"recipe": {"schema_version": 999, "steps": []}})
         assert st400 == 400
         b_store.clear()
+
+
+class TestWorkflowQARegressions:
+    """Permanent regression tests for BUG-V3-09, BUG-V3-10, BUG-V3-11, and BUG-V3-12."""
+
+    def test_bug_v3_09_null_and_bad_params_return_400_never_500(self) -> None:
+        from backend import browser_api
+        from backend.main import create_app
+        from fastapi.testclient import TestClient
+
+        f_store, f_bstore = DatasetStore(), BatchSessionStore()
+        b_store, b_bstore = DatasetStore(), BatchSessionStore()
+        app = create_app(dataset_store=f_store, batch_store=f_bstore)
+        csv_bytes = b"gene,log2fc,pvalue,group,sample_id\nTP53,2.5,0.001,A,S1_CTRL\nBRCA1,-1.8,0.01,B,S2_TRT\n"
+
+        with TestClient(app, raise_server_exceptions=False) as client:
+            f_ds = client.post("/api/upload", files={"file": ("genes.csv", csv_bytes, "text/csv")}).json()["dataset_id"]
+            b_ds = json.loads(
+                browser_api.dispatch(
+                    "POST",
+                    "/api/upload",
+                    file_bytes=csv_bytes,
+                    form_fields={"filename": "genes.csv"},
+                    active_store=b_store,
+                    active_batch_store=b_bstore,
+                )["body"]
+            )["dataset_id"]
+
+            cases = [
+                ("/api/dashboard/kpi", lambda d: {
+                    "dataset_id": d, "widgets": [{"id": "k1", "metric": "volcano_hits", "params": {"fc_col": "log2fc", "p_col": "pvalue", "fc_threshold": None}}]
+                }),
+                ("/api/dashboard/kpi", lambda d: {
+                    "dataset_id": d, "widgets": [{"id": "k1", "metric": "volcano_hits", "params": {"fc_col": "log2fc", "p_col": "pvalue", "p_threshold": None}}]
+                }),
+                ("/api/export/dashboard-html", lambda d: {
+                    "dataset_id": d, "dashboard": {"version": 1, "title": "T", "columns": 12, "widgets": [
+                        {"id": "w1", "type": "kpi", "title": "K", "layout": {"col_span": None, "row_span": 1}, "config": {"metric": "row_count"}}
+                    ]}
+                }),
+                ("/api/export/dashboard-html", lambda d: {
+                    "dataset_id": d, "dashboard": {"version": 1, "title": "T", "columns": 12, "widgets": [
+                        {"id": "w1", "type": "table_preview", "title": "Tbl", "layout": {"col_span": 6, "row_span": 2}, "config": {"limit": None}}
+                    ]}
+                }),
+                ("/api/dashboard/code", lambda d: {
+                    "dataset_id": d, "dashboard": {"version": 1, "title": "T", "columns": 12, "widgets": [
+                        {"id": "w1", "type": "kpi", "title": "V", "layout": {"col_span": 3, "row_span": 1},
+                         "config": {"metric": "volcano_hits", "params": {"fc_col": "log2fc", "p_col": "pvalue", "fc_threshold": None}}}
+                    ]}
+                }),
+                ("/api/dashboard/code", lambda d: {
+                    "dataset_id": d, "dashboard": {"version": 1, "title": "T", "columns": 12, "widgets": [
+                        {"id": "w1", "type": "table_preview", "title": "Tbl", "layout": {"col_span": 6, "row_span": 2}, "config": {"limit": None}}
+                    ]}
+                }),
+                ("/api/batch/preflight", lambda _d: {
+                    "recipe": {"schema_version": 3, "steps": [], "ingest_options": {"skip_rows": [1]}},
+                    "file_schemas": [{"filename": "a.csv", "columns": ["x"]}],
+                }),
+                ("/api/batch/preflight", lambda _d: {
+                    "recipe": {"schema_version": 3, "steps": [], "ingest_options": {"skip_rows": True}},
+                    "file_schemas": [{"filename": "a.csv", "columns": ["x"]}],
+                }),
+                ("/api/batch/code", lambda _d: {
+                    "recipe": {"schema_version": 3, "steps": [
+                        {"op": "extract_tokens", "params": {"column": "sample_id", "mode": "regex", "pattern": "[unclosed"}}
+                    ]},
+                    "filenames": ["a.csv"],
+                }),
+                ("/api/batch/code", lambda _d: {
+                    "recipe": {"schema_version": 3, "steps": [
+                        {"op": "biotech_preset", "params": {"column": "log2fc", "preset": "arcsinh", "cofactor": None}}
+                    ]},
+                    "filenames": ["a.csv"],
+                }),
+                ("/api/batch/plots/code", lambda _d: {
+                    "plan": {"mode": "by_group", "chart_type": "scatter", "dpi": None, "items": []},
+                }),
+            ]
+            for path, fn in cases:
+                rf = client.post(path, json=fn(f_ds))
+                rb = browser_api.dispatch(
+                    "POST", path, body_text=json.dumps(fn(b_ds)), active_store=b_store, active_batch_store=b_bstore
+                )
+                assert rf.status_code in (400, 422), f"FastAPI {path}: {rf.status_code} {rf.text[:160]}"
+                assert rb["status"] in (400, 422), f"Browser {path}: {rb['status']} {str(rb.get('body'))[:160]}"
+        f_bstore.clear()
+        b_bstore.clear()
+
+    def test_bug_v3_10_dashboard_code_smart_skip_runpy_and_single_row_indices(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from backend.main import create_app
+        from fastapi.testclient import TestClient
+
+        raw_csv = (
+            "Instrument: QuantStudio 7\n"
+            "Operator: Scientist\n"
+            "Sample,Conc,Group\n"
+            "S1,1.5,A\nS2,2.5,A\nS3,3.5,B\nS4,4.5,B\n"
+        ).encode("utf-8")
+        (tmp_path / "plate.csv").write_bytes(raw_csv)
+
+        store, b_store = DatasetStore(), BatchSessionStore()
+        app = create_app(dataset_store=store, batch_store=b_store)
+        with TestClient(app, raise_server_exceptions=False) as client:
+            r_up = client.post(
+                "/api/upload",
+                files={"file": ("plate.csv", raw_csv, "text/csv")},
+                data={"header_anchor": "Sample"},
+            )
+            assert r_up.status_code == 200
+            ds_id = r_up.json()["dataset_id"]
+
+            r = client.post(
+                "/api/dashboard/code",
+                json={
+                    "dataset_id": ds_id,
+                    "dashboard": {
+                        "version": 1,
+                        "title": "Smart Dash",
+                        "columns": 12,
+                        "widgets": [
+                            {
+                                "id": "k1",
+                                "type": "kpi",
+                                "title": "Mean",
+                                "dataset_id": ds_id,
+                                "layout": {"col": 1, "row": 1, "col_span": 3, "row_span": 1},
+                                "config": {"metric": "mean", "column": "Conc"},
+                            }
+                        ],
+                    },
+                    "filter_state": {"row_indices": [0, 2, 3], "sort": [{"column": "Conc", "dir": "desc"}]},
+                },
+            )
+            assert r.status_code == 200, r.text
+            code = r.json()["code"]
+            assert code.count("df_filtered.index.isin(") == 1
+
+        script_path = tmp_path / "dash_repro.py"
+        script_path.write_text(code, encoding="utf-8")
+        monkeypatch.chdir(tmp_path)
+        ns = runpy.run_path(str(script_path))
+        assert ns["df_filtered"]["Sample"].tolist() == ["S4", "S3", "S1"]
+        assert ns["dashboard_kpis"]["k1"] == pytest.approx((1.5 + 3.5 + 4.5) / 3.0)
+        b_store.clear()
+
+    def test_bug_v3_11_interactive_dashboard_html_works_with_custom_or_missing_plotly_bundle(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        import backend.dashboard as dash_mod
+
+        dash = {
+            "version": 1,
+            "title": "Fallback Test",
+            "columns": 12,
+            "widgets": [
+                {
+                    "id": "c1",
+                    "type": "chart",
+                    "title": "Scatter",
+                    "layout": {"col": 1, "row": 1, "col_span": 6, "row_span": 2},
+                    "config": {"chart_type": "scatter"},
+                }
+            ],
+        }
+        renders = {
+            "c1": {"plot_payload": {"traces": [{"type": "scatter", "x": [1, 2], "y": [3, 4]}], "layout": {}}}
+        }
+
+        # 1. Explicit plotly_js_text parameter embeds cleanly
+        html_custom = build_dashboard_html(
+            dash, widget_renders=renders, interactive_plotly=True, plotly_js_text="window.Plotly={newPlot:function(){}};"
+        )
+        assert "window.Plotly={newPlot:function(){}};" in html_custom
+        assert "http://" not in html_custom and "https://" not in html_custom
+
+        # 2. Missing vendored Plotly bundle gracefully emits zero-external-URL SVG fallback (never HTTP 400!)
+        monkeypatch.setattr(dash_mod, "VENDORED_PLOTLY_PATH", tmp_path / "nonexistent_plotly.js")
+        monkeypatch.chdir(tmp_path)
+        html_fb = build_dashboard_html(dash, widget_renders=renders, interactive_plotly=True)
+        assert "_dlRenderFallbackPlot" in html_fb
+        assert "innerHTML" not in html_fb
+        assert "http://" not in html_fb and "https://" not in html_fb
+
+    def test_bug_v3_12_dashboard_kpi_extreme_floats_zero_runtime_warnings(self) -> None:
+        import warnings
+
+        csv_bytes = b"extreme\n1e308\n-1e308\n1e308\n-1e308\n"
+        store = DatasetStore()
+        ds = store.put(ingest_bytes(csv_bytes, "ext.csv"), pinned=True)
+
+        widgets = [
+            {"id": "k1", "metric": "mean", "column": "extreme"},
+            {"id": "k2", "metric": "sd", "column": "extreme"},
+            {"id": "k3", "metric": "sum", "column": "extreme"},
+            {"id": "k4", "metric": "median", "column": "extreme"},
+        ]
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", RuntimeWarning)
+            res = evaluate_dashboard_kpis(ds.df, ds.total_rows, ds.column_types, widgets)
+        assert caught == []
+        json.dumps(res, allow_nan=False)
+        by_id = {r["id"]: r["raw_value"] for r in res}
+        assert by_id["k1"] == pytest.approx(0.0)
+        assert by_id["k4"] == pytest.approx(0.0)
+

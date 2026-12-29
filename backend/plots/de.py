@@ -33,6 +33,21 @@ from backend.plots.common import (
     escape_plotly_text,
 )
 
+def _extract_de_row_indices(
+    df_filtered: pd.DataFrame, pos_indices: np.ndarray
+) -> list[int]:
+    """Return canonical stored.df integer row indices for 0-based positional indices."""
+    idx_vals = df_filtered.index.to_numpy()
+    out: list[int] = []
+    for pos in pos_indices.tolist():
+        raw = idx_vals[int(pos)]
+        if isinstance(raw, (int, np.integer)):
+            out.append(int(raw))
+        else:
+            out.append(int(pos))
+    return out
+
+
 def _classify_de_points(
     fc_vals: np.ndarray,
     p_vals: Optional[np.ndarray],
@@ -426,6 +441,7 @@ def _build_volcano(
 
     plotted_rows = int(len(selected_pos))
     plotted_df_idx = valid_idx[selected_pos]
+    plotted_row_ids = _extract_de_row_indices(df_filtered, plotted_df_idx)
     x_plot = fc_valid[selected_pos]
     y_plot = neg_log10_p[selected_pos]
     p_plot = p_eff[selected_pos]
@@ -461,7 +477,7 @@ def _build_volcano(
                 hover_parts.append(f"<b>{label_col_esc}:</b> %{{text}}")
             hover_parts.append(f"Class: {cls_name}")
             hover_parts.append(f"{x_esc}: %{{x:.4g}}")
-            hover_parts.append(f"{y_esc}: %{{customdata:.3e}}")
+            hover_parts.append(f"{y_esc}: %{{customdata[1]:.3e}}")
             hover_parts.append(f"{y_title_esc}: %{{y:.4g}}")
 
             tr: dict[str, Any] = {
@@ -470,7 +486,10 @@ def _build_volcano(
                 "name": f"{cls_name} ({total_cls_cnt:,})",
                 "x": x_plot[pos_arr].tolist(),
                 "y": y_plot[pos_arr].tolist(),
-                "customdata": p_plot[pos_arr].tolist(),
+                "customdata": [
+                    [plotted_row_ids[int(i)], float(p_plot[int(i)])]
+                    for i in pos_arr.tolist()
+                ],
                 "marker": {
                     "color": cls_color,
                     "size": marker_size,
@@ -693,6 +712,7 @@ def _build_ma(
 
     plotted_rows = int(len(selected_pos))
     plotted_df_idx = valid_idx[selected_pos]
+    plotted_row_ids = _extract_de_row_indices(df_filtered, plotted_df_idx)
     x_plot = a_valid[selected_pos]
     y_plot = m_valid[selected_pos]
     up_plot = up_mask[selected_pos]
@@ -734,6 +754,7 @@ def _build_ma(
                 "name": f"{cls_name} ({total_cls_cnt:,})",
                 "x": x_plot[pos_arr].tolist(),
                 "y": y_plot[pos_arr].tolist(),
+                "customdata": [plotted_row_ids[int(i)] for i in pos_arr.tolist()],
                 "marker": {
                     "color": cls_color,
                     "size": marker_size,

@@ -270,7 +270,14 @@ def validate_pipeline_recipe(recipe: Mapping[str, Any]) -> dict[str, Any]:
     raw_ingest = recipe.get("ingest_options") or {}
     if not isinstance(raw_ingest, Mapping):
         raise BatchError("Invalid recipe 'ingest_options': expected a JSON object.")
-    skip_rows = _validate_skip_rows(int(raw_ingest.get("skip_rows", 0) or 0))
+    raw_skip = raw_ingest.get("skip_rows", 0)
+    if raw_skip is None:
+        raw_skip = 0
+    if isinstance(raw_skip, bool) or not isinstance(raw_skip, (int, np.integer)):
+        raise BatchError(
+            f"Invalid recipe 'ingest_options.skip_rows' {raw_skip!r}: expected a non-negative integer."
+        )
+    skip_rows = _validate_skip_rows(int(raw_skip))
     header_anchor = _validate_header_anchor(raw_ingest.get("header_anchor"))
     auto_detect = bool(raw_ingest.get("auto_detect_header", False))
     raw_ov = raw_ingest.get("type_overrides") or {}
@@ -2244,12 +2251,29 @@ def generate_batch_plot_script(
     source_filename: str = "dataset.csv",
 ) -> str:
     """Generate a standalone, strictly repr()-quoted Python script reproducing a M2 Batch Figure Export."""
+    if not isinstance(plan, Mapping):
+        raise BatchError("Invalid batch plot plan: expected a JSON object.")
     mode = str(plan.get("mode", "by_group"))
     chart_type = str(plan.get("chart_type", "scatter"))
-    formats = list(plan.get("formats") or ["svg"])
-    dpi = int(plan.get("dpi", 300))
-    locked_ranges = dict(plan.get("locked_ranges") or {})
-    items = list(plan.get("items") or [])
+    raw_formats = plan.get("formats", ["svg"])
+    if not isinstance(raw_formats, list) or not raw_formats:
+        raise BatchError(f"Invalid batch plot plan 'formats' {raw_formats!r}: expected a non-empty list.")
+    formats = [str(f) for f in raw_formats]
+    if "dpi" in plan:
+        raw_dpi = plan["dpi"]
+        if isinstance(raw_dpi, bool) or not isinstance(raw_dpi, (int, np.integer)) or int(raw_dpi) not in (300, 600):
+            raise BatchError(f"Invalid batch plot plan 'dpi' {raw_dpi!r}: expected 300 or 600.")
+        dpi = int(raw_dpi)
+    else:
+        dpi = 300
+    raw_locked = plan.get("locked_ranges")
+    if raw_locked is not None and not isinstance(raw_locked, Mapping):
+        raise BatchError("Invalid batch plot plan 'locked_ranges': expected a JSON object or null.")
+    locked_ranges = dict(raw_locked or {})
+    raw_items = plan.get("items", [])
+    if not isinstance(raw_items, list):
+        raise BatchError("Invalid batch plot plan 'items': expected a list.")
+    items = [it for it in raw_items if isinstance(it, Mapping)]
 
     compact_items = [
         {
