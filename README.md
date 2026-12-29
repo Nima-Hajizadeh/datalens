@@ -101,7 +101,7 @@ python3 -m venv .venv
 .venv/bin/python scripts/build_pages.py --out _site
 ```
 
-The ready-to-use GitHub Actions workflow template lives at [`scripts/pages.workflow.yml`](scripts/pages.workflow.yml) (move to `.github/workflows/pages.yml` after granting the `workflow` OAuth scope via `gh auth refresh -h github.com -s workflow` for automated deploy-on-push; manual builds publish directly to the `gh-pages` branch).
+GitHub Actions automatically builds and deploys the site on every push to `main` via [`.github/workflows/pages.yml`](.github/workflows/pages.yml).
 
 ---
 
@@ -152,7 +152,8 @@ datalens/
 │   │               brushing, axis_dnd, split_view, dashboard, workflow_panels,
 │   │               data_engine, data_engine_worker, pyodide_client, pyodide_worker)
 │   └── vendor/    (plotly-2.35.2.min.js)
-├── scripts/       (build_pages.py, benchmark.py, pages.workflow.yml)
+├── .github/workflows/pages.yml
+├── scripts/       (build_pages.py, benchmark.py)
 ├── sample_data/   (generate_sample.py, research_sample.tsv)
 └── tests/         (508 backend/parity/codegen/perf/adversarial + 38 Playwright Chrome E2E)
 ```
