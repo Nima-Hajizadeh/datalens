@@ -33,6 +33,7 @@ const GENE_GUARD_LABELS = {
 
 let qualityStale = true;
 let qualityEventsBound = false;
+let qualityBgTimer = null;
 
 /** Update the non-blocking top-bar / tab quality issue count badge (#quality-badge). */
 export function updateQualityBadge(report) {
@@ -397,11 +398,29 @@ export function bindQualityEvents() {
 
   on("dataset-loaded", () => {
     qualityStale = true;
-    fetchDataQuality({ silent: true });
+    if (qualityBgTimer !== null) {
+      window.clearTimeout(qualityBgTimer);
+      qualityBgTimer = null;
+    }
+    if (state.activeTab === "quality") {
+      fetchDataQuality({ silent: false });
+    } else {
+      const targetDatasetId = state.datasetId;
+      qualityBgTimer = window.setTimeout(() => {
+        qualityBgTimer = null;
+        if (state.datasetId && state.datasetId === targetDatasetId && qualityStale) {
+          fetchDataQuality({ silent: true });
+        }
+      }, 60);
+    }
   });
 
   on("dataset-cleared", () => {
     qualityStale = true;
+    if (qualityBgTimer !== null) {
+      window.clearTimeout(qualityBgTimer);
+      qualityBgTimer = null;
+    }
     updateQualityBadge(null);
     renderQualityReport(null);
   });

@@ -242,7 +242,7 @@ button, input, select, textarea, summary, [tabindex] {
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
-  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease, opacity 0.14s ease;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
   padding: 7px 12px;
   font-size: 13px;
   line-height: 1.2;
@@ -3935,4 +3935,759 @@ body.is-col-resizing {
   align-items: center;
   gap: 4px;
   flex-shrink: 0;
+}
+
+
+/* =========================================================================
+   DataLens v3 — Phase 1 Minimalist Shell, Icon Rail, Start Screen & >=80% Viewport
+   ========================================================================= */
+
+/* Slim 44px Top Bar (strictly <= 6 interactive controls) */
+.topbar {
+  height: 44px;
+  padding: 0 10px;
+  gap: 8px;
+}
+
+.topbar-left {
+  flex: 1 1 auto;
+  gap: 7px;
+}
+
+.topbar-center {
+  flex: 0 1 300px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
+}
+
+.topbar-right {
+  flex: 0 0 auto;
+  gap: 6px;
+}
+
+.command-trigger-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  max-width: 290px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg);
+  color: var(--muted);
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  transition: border-color 0.14s ease, color 0.14s ease, background-color 0.14s ease;
+}
+
+.command-trigger-btn:hover {
+  border-color: var(--accent);
+  color: var(--text);
+  background: var(--surface);
+}
+
+.command-trigger-placeholder {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.command-trigger-kbd {
+  margin-left: auto;
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  padding: 1px 5px;
+  border-radius: var(--radius-xs);
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  color: var(--text);
+}
+
+.topbar-floating-menu {
+  position: fixed;
+  top: 48px;
+  right: 10px;
+  z-index: 80;
+}
+
+.dropdown-menu-left {
+  left: 0;
+  right: auto;
+}
+
+/* Slim 48px Left Icon Rail */
+.icon-rail {
+  width: 48px;
+  flex: 0 0 48px;
+  background: var(--panel);
+  border-right: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 6px 0;
+  gap: 4px;
+  z-index: 25;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+.icon-rail .workspace-tabs,
+.icon-rail .rail-group {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  height: auto;
+  padding: 0;
+  background: transparent;
+  border-bottom: none;
+}
+
+.icon-rail .rail-bottom {
+  margin-top: auto;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+
+.rail-divider {
+  width: 24px;
+  height: 1px;
+  background: var(--border);
+  margin: 4px 0;
+  flex-shrink: 0;
+}
+
+.icon-rail .rail-btn,
+.icon-rail .tab-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  min-width: 36px;
+  min-height: 36px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--muted);
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.icon-rail .rail-btn:hover:not(:disabled),
+.icon-rail .tab-btn:hover:not(:disabled) {
+  background: var(--surface);
+  color: var(--text);
+}
+
+.icon-rail .rail-btn:disabled,
+.icon-rail .tab-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.icon-rail .tab-btn.active,
+.icon-rail .rail-btn.is-panel-active {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  border-color: var(--accent-border);
+}
+
+.icon-rail .tab-btn.active::before,
+.icon-rail .rail-btn.is-panel-active::before {
+  content: "";
+  position: absolute;
+  left: -6px;
+  top: 7px;
+  bottom: 7px;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: var(--accent);
+}
+
+.rail-badge {
+  position: absolute;
+  top: 1px;
+  right: 1px;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 3px;
+  border-radius: 999px;
+  background: var(--accent-solid);
+  color: #FFFFFF;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 15px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+
+/* On-Demand Collapsible Side Drawer Header */
+.drawer-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px 6px 12px;
+  min-height: 36px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.drawer-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  letter-spacing: -0.01em;
+}
+
+/* Contextual Multi-Dataset Switcher Strip (hidden when <= 1 dataset) */
+.dataset-switcher-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+
+.dataset-switcher-bar select {
+  max-width: 240px;
+  min-width: 120px;
+}
+
+/* Compact Table Toolbar (36px single-row on 1440px -> ~88% table area) */
+.table-toolbar {
+  padding: 4px 10px;
+  min-height: 36px;
+  gap: 6px;
+}
+
+.table-toolbar-left,
+.table-toolbar-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.table-search-input {
+  width: 144px;
+  height: 26px;
+}
+
+.table-toolbar #delimiter-select {
+  max-width: 108px;
+}
+
+.columns-popover-search {
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border);
+}
+
+.columns-search-input {
+  width: 100%;
+  height: 26px;
+  padding: 2px 8px;
+}
+
+.col-menu-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.col-menu-btn:hover,
+.col-menu-btn:focus-visible {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.col-context-menu {
+  position: fixed;
+  z-index: 85;
+  min-width: 244px;
+}
+
+.col-context-menu .dropdown-item {
+  gap: 14px;
+}
+
+/* 2D Horizontal + Vertical Virtualized Wide Table */
+.data-table.is-h-virtual {
+  table-layout: fixed;
+  min-width: 0;
+}
+
+.data-table th.virtual-col-spacer,
+.data-table td.virtual-col-spacer {
+  padding: 0 !important;
+  border: 0 !important;
+  background: transparent !important;
+  pointer-events: none;
+}
+
+/* Compact Visualize Studio (>= 80% Chart Canvas on 1440x900, incl. Volcano) */
+.panel-visualize {
+  overflow: hidden;
+}
+
+.panel-visualize.has-companion {
+  overflow-y: auto;
+}
+
+.viz-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 3px 8px;
+  min-height: 32px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+  position: relative;
+  z-index: 20;
+}
+
+.viz-controls-primary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.viz-param-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
+}
+
+.viz-controls .viz-field {
+  flex-direction: row;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.viz-controls .viz-field-label {
+  font-size: 10px;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+
+.viz-controls .viz-select {
+  min-width: 64px;
+  max-width: 96px;
+  padding-left: 5px;
+  padding-right: 20px;
+  font-size: 11.5px;
+}
+
+.viz-controls #chart-type-select {
+  max-width: 126px;
+  padding-left: 5px;
+  padding-right: 20px;
+  font-size: 11.5px;
+}
+
+.viz-controls .viz-number-input {
+  width: 60px;
+  padding: 0 6px;
+  font-size: 11.5px;
+}
+
+.viz-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.viz-actions .btn-xs {
+  padding: 0 7px;
+  font-size: 11.5px;
+}
+
+.viz-actions .toggle-switch {
+  padding: 2px 6px;
+  gap: 5px;
+}
+
+/* Inline Studio Options Popover (0px extra vertical height when closed!) */
+.viz-studio-popover {
+  position: static;
+  border: none;
+  background: transparent;
+  padding: 0;
+  flex-shrink: 0;
+}
+
+.viz-studio-popover > .viz-advanced-summary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 26px;
+  min-height: 26px;
+  padding: 0 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  list-style: none;
+  white-space: nowrap;
+}
+
+.viz-studio-popover > .viz-advanced-summary::-webkit-details-marker {
+  display: none;
+}
+
+.viz-studio-popover[open] > .viz-advanced-summary {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.viz-studio-popover > .viz-advanced-body {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 10px;
+  width: min(640px, calc(100% - 20px));
+  max-height: 62vh;
+  overflow-y: auto;
+  padding: 12px;
+  border-radius: var(--radius-md);
+  background: var(--panel);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-popover);
+  z-index: 65;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 10px;
+  align-items: end;
+}
+
+.viz-studio-popover .viz-field {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 3px;
+}
+
+.viz-studio-popover .viz-select,
+.viz-studio-popover .viz-text-input,
+.viz-studio-popover .viz-number-input {
+  width: 100%;
+  max-width: none;
+}
+
+.viz-check-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 26px;
+  cursor: pointer;
+}
+
+.viz-check-field input {
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+.viz-de-bar {
+  padding: 1px 10px;
+  min-height: 26px;
+}
+
+.viz-warnings {
+  padding: 1px 10px;
+  gap: 4px;
+  font-size: 11px;
+  line-height: 1.2;
+}
+
+.viz-warning-pill {
+  padding: 1px 7px;
+  font-size: 11px;
+  line-height: 1.25;
+}
+
+.viz-canvas-wrap {
+  flex: 1 1 auto;
+  min-height: 360px;
+  padding: 0;
+  overflow: hidden;
+  display: flex;
+}
+
+.panel-visualize.has-companion .viz-canvas-wrap {
+  min-height: 440px;
+  flex-shrink: 0;
+}
+
+.viz-canvas {
+  flex: 1 1 auto;
+  width: 100%;
+  height: 100%;
+  min-height: 360px;
+  border: none;
+  border-radius: 0;
+}
+
+.viz-status {
+  padding: 1px 10px;
+  min-height: 20px;
+  border-bottom: none;
+  border-top: 1px solid var(--border);
+  flex-wrap: nowrap;
+  overflow-x: auto;
+}
+
+/* Task-Organized Start Screen (V3-06) */
+.empty-state {
+  align-items: flex-start;
+  padding: 24px 20px;
+}
+
+.start-screen {
+  width: 100%;
+  max-width: 980px;
+  margin: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.start-hero {
+  padding: 24px 26px;
+  border-radius: var(--radius-lg);
+  background: var(--panel);
+  border: 1px dashed var(--border-strong);
+  text-align: center;
+  transition: border-color 0.16s ease, background-color 0.16s ease;
+}
+
+.empty-state.drag-over .start-hero {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.start-hero .empty-actions {
+  margin-bottom: 12px;
+}
+
+.start-drop-hint {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.task-cards-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+  gap: 12px;
+}
+
+.task-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px 16px;
+  border-radius: var(--radius-md);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  transition: border-color 0.14s ease, background-color 0.14s ease;
+}
+
+.task-card:hover {
+  border-color: var(--accent-border);
+}
+
+.task-card-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.task-card-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border-radius: var(--radius-sm);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  flex-shrink: 0;
+}
+
+.task-card-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.task-card-desc {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.48;
+  flex: 1 1 auto;
+}
+
+.task-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+}
+
+/* Plain-Language Analysis Help Card (V3-08) */
+.analysis-help-card {
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12px;
+}
+
+.analysis-help-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  min-height: 24px;
+  list-style: none;
+}
+
+.analysis-help-summary::-webkit-details-marker {
+  display: none;
+}
+
+.analysis-help-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 4px;
+}
+
+.analysis-help-row {
+  margin: 0;
+  color: var(--muted);
+  line-height: 1.45;
+}
+
+.analysis-help-row strong {
+  color: var(--text);
+  font-weight: 600;
+}
+
+/* Responsive Safeguards for 1024px+ (Zero horizontal overflow) */
+@media (max-width: 1180px) {
+  .command-trigger-placeholder {
+    display: none;
+  }
+  .command-trigger-btn {
+    width: auto;
+    padding: 0 8px;
+  }
+  .topbar-center {
+    flex: 0 0 auto;
+  }
+  .viz-controls {
+    flex-wrap: wrap;
+  }
+  .viz-controls-primary {
+    flex-wrap: wrap;
+    overflow-x: visible;
+  }
+  .viz-param-controls {
+    flex-wrap: wrap;
+  }
+}
+
+@media (max-width: 1080px) {
+  .topbar {
+    gap: 5px;
+    padding: 0 8px;
+  }
+  .filename-badge {
+    max-width: 140px;
+  }
+  .sidebar {
+    width: 280px;
+    flex-basis: 280px;
+  }
+}
+
+/* Light Theme Refinements for v3 Components */
+:root[data-theme="light"] .icon-rail {
+  background: var(--panel);
+}
+
+:root[data-theme="light"] .command-trigger-btn {
+  background: var(--surface);
+  color: var(--muted);
+}
+
+:root[data-theme="light"] .command-trigger-btn:hover {
+  background: var(--panel);
+  color: var(--text);
+}
+
+:root[data-theme="light"] .viz-studio-popover > .viz-advanced-summary {
+  background: var(--surface);
+  color: var(--text);
+}
+
+:root[data-theme="light"] .analysis-help-card {
+  background: var(--surface);
 }

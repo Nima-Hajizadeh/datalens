@@ -169,6 +169,14 @@ def _load_sample_click(page: Page, live_server: str) -> None:
     expect(page.locator("#row-badge")).to_contain_text("2,000 / 2,000 rows")
 
 
+def _ensure_sidebar_open(page: Page) -> None:
+    """Open the on-demand collapsible side panel drawer if currently closed."""
+    toggle = page.locator("#btn-toggle-sidebar")
+    if toggle.get_attribute("aria-expanded") != "true":
+        toggle.click()
+        expect(toggle).to_have_attribute("aria-expanded", "true")
+
+
 def _parse_png_ihdr_and_phys(png_bytes: bytes) -> dict[str, Any]:
     """Parse PNG binary signature, IHDR width/height, and pHYs chunk with CRC-32 validation."""
     assert png_bytes[:8] == b"\x89PNG\r\n\x1a\n", "Invalid PNG signature"
@@ -408,6 +416,7 @@ def test_e2e_v2_01_first_time_user_walkthrough(
     expect(page.locator("#help-modal")).to_be_hidden()
 
     # Add a filter -> switch to Visualize -> export PNG
+    _ensure_sidebar_open(page)
     page.locator("#btn-add-filter").click()
     card = page.locator(".filter-card").first
     card.locator(".filter-col-select").select_option("p_value")
@@ -622,6 +631,7 @@ def test_e2e_v2_04_transforms_presets_typos_undo_redo_and_recipe(
     expect(page.locator("#row-badge")).to_contain_text("7 / 7 rows")
 
     # Open Transforms & History drawer
+    _ensure_sidebar_open(page)
     page.locator("#transform-drawer > summary").click()
     expect(page.locator("#transform-builder-content")).to_be_visible()
 
@@ -774,6 +784,7 @@ def test_e2e_v2_05_data_quality_and_extended_gene_guard(
     expect(page.locator("#row-badge")).to_contain_text("3 / 10 rows")
 
     # Reset filter, go back to Quality tab, click "Deduplicate Rows" -> 9 rows, 0 duplicates
+    _ensure_sidebar_open(page)
     page.locator("#btn-reset-filters").click()
     expect(page.locator("#row-badge")).to_contain_text("10 / 10 rows")
     page.locator("#tab-quality").click()
@@ -809,6 +820,7 @@ def test_e2e_v2_06_nested_filters_facets_virtual_table_and_header_features(
     _load_sample_click(page, live_server)
 
     # 1. Nested Filters: (log2_fold_change >= 1 OR log2_fold_change <= -1) AND p_value <= 0.05
+    _ensure_sidebar_open(page)
     page.locator("#btn-add-filter").click()
     root_card = page.locator("#filter-list > .filter-card").first
     root_card.locator(".filter-col-select").select_option("p_value")
@@ -1243,6 +1255,7 @@ def test_e2e_v2_08_all_11_charts_studio_dpi_phys_brushing_composer_and_cvd(
     expect(page.locator("#viz-brush-drawer")).to_contain_text("3 points")
     page.locator("#btn-brush-filter-table").click()
     expect(page.locator("#row-badge")).to_contain_text("3 / 2,000 rows")
+    _ensure_sidebar_open(page)
     page.locator("#btn-reset-filters").click()
     expect(page.locator("#row-badge")).to_contain_text("2,000 / 2,000 rows")
 
@@ -1288,6 +1301,7 @@ def test_e2e_v2_09_reproducibility_project_bundle_py_ipynb_and_offline_html(
     _load_sample_click(page, live_server)
 
     # Apply exact filter (p_value <= 0.05 AND log2_fold_change >= 1.5 -> 102 rows)
+    _ensure_sidebar_open(page)
     page.locator("#btn-add-filter").click()
     c1 = page.locator(".filter-card").nth(0)
     c1.locator(".filter-col-select").select_option("p_value")
@@ -1459,6 +1473,7 @@ def test_e2e_v2_10_command_palette_light_charts_wcag_aa_and_stress(
 
     # 3. Populate interactive UI elements so WCAG audit inspects them all
     page.locator("#tab-table").click()
+    _ensure_sidebar_open(page)
     page.locator("#btn-add-filter").click()
     page.locator(".filter-card").first.locator(".filter-col-select").select_option("p_value")
     page.locator(".filter-card").first.locator(".filter-op-select").select_option("lte")

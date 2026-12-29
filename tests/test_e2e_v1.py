@@ -139,8 +139,17 @@ def _upload_sample(page: Page, live_server: str) -> None:
     expect(page.locator("#row-badge")).to_contain_text("2,000 / 2,000 rows")
 
 
+def _ensure_sidebar_open(page: Page) -> None:
+    """Open the on-demand collapsible side panel drawer if currently closed."""
+    toggle = page.locator("#btn-toggle-sidebar")
+    if toggle.get_attribute("aria-expanded") != "true":
+        toggle.click()
+        expect(toggle).to_have_attribute("aria-expanded", "true")
+
+
 def _apply_volcano_filters(page: Page) -> None:
     """Apply p_value <= 0.05 AND log2_fold_change >= 1.5 and wait for 102 rows."""
+    _ensure_sidebar_open(page)
     page.locator("#btn-add-filter").click()
     card1 = page.locator(".filter-card").nth(0)
     card1.locator(".filter-col-select").select_option("p_value")
@@ -822,13 +831,22 @@ def test_e2e_sidebar_toggle_and_zero_overflow_viewports(
 
     page.locator("#file-input").set_input_files(str(SAMPLE_TSV))
     expect(page.locator("#row-badge")).to_contain_text("2,000 / 2,000 rows")
-    assert_no_overflow("table-open-sidebar")
 
-    # Collapse sidebar
-    page.locator("#btn-toggle-sidebar").click()
+    # Side panel starts collapsed by default (v3 minimal layout)
     expect(page.locator("#btn-toggle-sidebar")).to_have_attribute("aria-expanded", "false")
     expect(page.locator("#sidebar")).to_have_class("sidebar collapsed")
     assert_no_overflow("table-collapsed-sidebar")
+
+    # Open sidebar
+    page.locator("#btn-toggle-sidebar").click()
+    expect(page.locator("#btn-toggle-sidebar")).to_have_attribute("aria-expanded", "true")
+    assert_no_overflow("table-open-sidebar")
+
+    # Collapse sidebar again
+    page.locator("#btn-toggle-sidebar").click()
+    expect(page.locator("#btn-toggle-sidebar")).to_have_attribute("aria-expanded", "false")
+    expect(page.locator("#sidebar")).to_have_class("sidebar collapsed")
+    assert_no_overflow("table-collapsed-sidebar-again")
 
     # Restore sidebar
     page.locator("#btn-toggle-sidebar").click()

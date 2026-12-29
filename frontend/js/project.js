@@ -55,6 +55,12 @@ export function toggleExportMenu() {
     return;
   }
   const willOpen = menu.hidden;
+  if (willOpen) {
+    const rect = btn.getBoundingClientRect();
+    menu.style.top = `${Math.round(rect.bottom + 4)}px`;
+    menu.style.right = `${Math.max(8, Math.round(window.innerWidth - rect.right))}px`;
+    menu.style.left = "auto";
+  }
   menu.hidden = !willOpen;
   btn.setAttribute("aria-expanded", willOpen ? "true" : "false");
 }
@@ -495,8 +501,9 @@ export function bindProjectEvents() {
   }
 
   document.addEventListener("click", (evt) => {
-    const wrap = byId("export-dropdown-wrap");
-    if (wrap && !wrap.contains(evt.target)) {
+    const menu = byId("export-menu");
+    const btn = byId("btn-export-menu");
+    if (menu && !menu.hidden && !menu.contains(evt.target) && (!btn || !btn.contains(evt.target))) {
       closeExportMenu();
     }
   });
