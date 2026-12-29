@@ -1,0 +1,658 @@
+/* ==========================================================================
+   DataLens v3 — Bio & Scientific Workbench + Interactive Plate Editor CSS
+   (V3-12..V3-20, V3-27..V3-33)
+   WCAG 2.2 AA: >= 4.5:1 text contrast (Dark & Light), >= 24x24px targets,
+   zero external URLs, zero horizontal page overflow from 1024px width.
+   ========================================================================== */
+
+.panel-assays {
+  overflow-y: auto;
+  padding: 14px 16px;
+  min-height: 0;
+  flex: 1 1 auto;
+}
+
+.bio-workbench-grid {
+  display: grid;
+  grid-template-columns: minmax(310px, 370px) minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+  min-width: 0;
+}
+
+.bio-controls-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  padding: 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--panel);
+  min-width: 0;
+}
+
+.bio-results-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+/* Task Group Pills */
+.bio-group-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.bio-group-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 26px;
+  min-width: 26px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.bio-group-pill:hover {
+  background: var(--surface-hover);
+  border-color: var(--accent-border);
+}
+
+.bio-group-pill.active {
+  background: #2563eb;
+  border-color: #2563eb;
+  color: #ffffff;
+}
+
+/* Parameter Fields */
+.bio-params-form {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.bio-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.bio-field-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.bio-field-row-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.bio-field-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.bio-check-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 24px;
+  font-size: 12px;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.bio-check-field input[type="checkbox"] {
+  margin: 0;
+  width: 15px;
+  height: 15px;
+  accent-color: var(--accent);
+  flex-shrink: 0;
+}
+
+.bio-textarea {
+  width: 100%;
+  resize: vertical;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.4;
+  padding: 6px 8px;
+}
+
+.bio-multi-cols {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  max-height: 132px;
+  overflow-y: auto;
+  padding: 6px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg);
+}
+
+.bio-multi-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 24px;
+  padding: 2px 7px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 11.5px;
+  cursor: pointer;
+  max-width: 100%;
+}
+
+.bio-multi-chip span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 150px;
+}
+
+.bio-multi-chip input[type="checkbox"] {
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+.bio-muted-note {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+/* Local-Only Online Cap Advisory */
+.bio-local-advisory {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--amber-border, rgba(245, 158, 11, 0.45));
+  background: var(--surface);
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--text);
+}
+
+.bio-local-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: var(--radius-xs);
+  background: #713f12;
+  color: #fef9c3;
+  font-size: 10.5px;
+  font-weight: 700;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.bio-plot-prefs {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.bio-run-btn {
+  width: 100%;
+  min-height: 34px;
+  font-size: 13px;
+}
+
+/* Results Pane */
+.bio-empty-results {
+  padding: 36px 24px;
+  border-radius: var(--radius-md);
+  border: 1px dashed var(--border-strong);
+  background: var(--panel);
+  text-align: center;
+}
+
+.bio-empty-title {
+  margin: 0 0 8px;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.bio-empty-desc {
+  margin: 0 auto;
+  max-width: 560px;
+  font-size: 12.5px;
+  color: var(--muted);
+  line-height: 1.5;
+}
+
+.bio-action-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.bio-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 10px;
+}
+
+.bio-apa-box {
+  padding: 11px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent);
+  background: var(--panel);
+  color: var(--text);
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+.bio-warnings-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 9px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--amber-border, rgba(245, 158, 11, 0.45));
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12px;
+}
+
+.bio-warning-line {
+  line-height: 1.4;
+}
+
+.bio-plot-card {
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--panel);
+  padding: 8px;
+  overflow: hidden;
+}
+
+.bio-plot-canvas {
+  width: 100%;
+  min-height: 400px;
+}
+
+.bio-result-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 13px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--panel);
+  min-width: 0;
+}
+
+.bio-result-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.bio-result-card-title {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.bio-result-count {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.bio-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.bio-summary-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.bio-summary-table th,
+.bio-summary-table td {
+  padding: 6px 10px;
+  text-align: left;
+  border-bottom: 1px solid var(--border);
+  white-space: nowrap;
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.bio-summary-table th {
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.bio-summary-table td {
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.bio-kv-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+  gap: 8px;
+}
+
+.bio-kv-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 7px 9px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.bio-kv-key {
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--muted);
+}
+
+.bio-kv-val {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ==========================================================================
+   Interactive 96 / 384-Well Plate Layout Editor (plate_editor.js)
+   ========================================================================== */
+
+.plate-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.plate-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.plate-toolbar-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.plate-selection-status {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.plate-grid-scroll {
+  width: 100%;
+  overflow-x: auto;
+  overflow-y: auto;
+  max-height: 520px;
+  padding: 6px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg);
+}
+
+.plate-grid {
+  display: grid;
+  gap: 3px;
+  width: max-content;
+  min-width: 100%;
+  user-select: none;
+}
+
+.plate-header-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  min-height: 24px;
+  padding: 0 4px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.plate-header-btn:hover,
+.plate-header-btn:focus-visible {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.plate-well-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  min-height: 24px;
+  height: 26px;
+  padding: 0 2px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-strong);
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  transition: transform 0.08s ease, box-shadow 0.08s ease;
+}
+
+.plate-well-btn.is-selected {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+/* Dark Theme WCAG AAA/AA Well Role Tokens */
+.plate-well-btn.role-unassigned {
+  background: #1d1d23;
+  color: #d4d4d8;
+}
+
+.plate-well-btn.role-sample,
+.plate-legend-chip.role-sample {
+  background: #1e3a5f;
+  color: #e0f2fe;
+  border-color: #3b82f6;
+}
+
+.plate-well-btn.role-pos_ctrl,
+.plate-legend-chip.role-pos_ctrl {
+  background: #14532d;
+  color: #dcfce7;
+  border-color: #22c55e;
+}
+
+.plate-well-btn.role-neg_ctrl,
+.plate-legend-chip.role-neg_ctrl {
+  background: #581c87;
+  color: #f3e8ff;
+  border-color: #a855f7;
+}
+
+.plate-well-btn.role-blank,
+.plate-legend-chip.role-blank {
+  background: #27272a;
+  color: #e4e4e7;
+  border-color: #71717a;
+}
+
+.plate-well-btn.role-standard,
+.plate-legend-chip.role-standard {
+  background: #713f12;
+  color: #fef9c3;
+  border-color: #eab308;
+}
+
+.plate-well-btn.role-empty,
+.plate-legend-chip.role-empty {
+  background: #111114;
+  color: #a1a1aa;
+  border-color: #3f3f46;
+}
+
+.plate-legend-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.plate-legend-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.plate-legend-badge {
+  font-weight: 700;
+}
+
+.plate-inspector {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.plate-inspector-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+  gap: 8px;
+}
+
+.plate-inspector-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* ==========================================================================
+   Light Theme WCAG 2.2 AA Overrides (>= 4.5:1 Verified)
+   ========================================================================== */
+
+:root[data-theme="light"] .bio-local-badge {
+  background: #fef3c7;
+  color: #78350f;
+}
+
+:root[data-theme="light"] .plate-well-btn.role-unassigned {
+  background: #f8fafc;
+  color: #334155;
+  border-color: #cbd5e1;
+}
+
+:root[data-theme="light"] .plate-well-btn.role-sample,
+:root[data-theme="light"] .plate-legend-chip.role-sample {
+  background: #dbeafe;
+  color: #1e3a8a;
+  border-color: #93c5fd;
+}
+
+:root[data-theme="light"] .plate-well-btn.role-pos_ctrl,
+:root[data-theme="light"] .plate-legend-chip.role-pos_ctrl {
+  background: #dcfce7;
+  color: #14532d;
+  border-color: #86efac;
+}
+
+:root[data-theme="light"] .plate-well-btn.role-neg_ctrl,
+:root[data-theme="light"] .plate-legend-chip.role-neg_ctrl {
+  background: #f3e8ff;
+  color: #581c87;
+  border-color: #d8b4fe;
+}
+
+:root[data-theme="light"] .plate-well-btn.role-blank,
+:root[data-theme="light"] .plate-legend-chip.role-blank {
+  background: #e2e8f0;
+  color: #1e293b;
+  border-color: #94a3b8;
+}
+
+:root[data-theme="light"] .plate-well-btn.role-standard,
+:root[data-theme="light"] .plate-legend-chip.role-standard {
+  background: #fef3c7;
+  color: #78350f;
+  border-color: #fcd34d;
+}
+
+:root[data-theme="light"] .plate-well-btn.role-empty,
+:root[data-theme="light"] .plate-legend-chip.role-empty {
+  background: #ffffff;
+  color: #475569;
+  border-color: #cbd5e1;
+}
+
+/* ==========================================================================
+   Responsive Layout (Usable from 1024px with Zero Horizontal Page Overflow)
+   ========================================================================== */
+
+@media (max-width: 1120px) {
+  .bio-workbench-grid {
+    grid-template-columns: minmax(275px, 320px) minmax(0, 1fr);
+    gap: 12px;
+  }
+}
+
+@media (max-width: 900px) {
+  .bio-workbench-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
