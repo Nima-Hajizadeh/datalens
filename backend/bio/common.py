@@ -146,28 +146,31 @@ def compute_fit_metrics(
     y_pred = np.asarray(y_pred, dtype=np.float64)
     n = int(len(y_obs))
     resid = y_obs - y_pred
-    if weights is not None:
-        w = np.asarray(weights, dtype=np.float64)
-        rss = float(np.sum(w * resid * resid))
-        y_bar = float(np.sum(w * y_obs) / np.sum(w)) if float(np.sum(w)) > 0 else float(np.mean(y_obs))
-        tss = float(np.sum(w * (y_obs - y_bar) ** 2))
-    else:
-        rss = float(np.sum(resid * resid))
-        tss = float(np.sum((y_obs - float(np.mean(y_obs))) ** 2))
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        if weights is not None:
+            w = np.asarray(weights, dtype=np.float64)
+            rss = float(np.sum(w * resid * resid))
+            w_sum = float(np.sum(w))
+            y_bar = float(np.sum(w * y_obs) / w_sum) if (math.isfinite(w_sum) and w_sum > 0) else float(np.mean(y_obs))
+            tss = float(np.sum(w * (y_obs - y_bar) ** 2))
+        else:
+            rss = float(np.sum(resid * resid))
+            tss = float(np.sum((y_obs - float(np.mean(y_obs))) ** 2))
 
-    rmse = math.sqrt(float(np.mean(resid * resid))) if n > 0 else None
-    r2 = (1.0 - rss / tss) if tss > 0.0 else (1.0 if rss == 0.0 else 0.0)
-    adj_r2: Optional[float] = None
-    if n > n_params + 1 and tss > 0.0:
-        adj_r2 = 1.0 - (1.0 - r2) * (n - 1) / (n - n_params - 1)
+        mse = float(np.mean(resid * resid)) if n > 0 else float("nan")
+        rmse = math.sqrt(mse) if (math.isfinite(mse) and mse >= 0.0) else None
+        r2 = (1.0 - rss / tss) if (math.isfinite(rss) and math.isfinite(tss) and tss > 0.0) else (1.0 if rss == 0.0 else None)
+        adj_r2: Optional[float] = None
+        if n > n_params + 1 and r2 is not None and math.isfinite(tss) and tss > 0.0:
+            adj_r2 = 1.0 - (1.0 - r2) * (n - 1) / (n - n_params - 1)
 
-    aicc: Optional[float] = None
-    k_eff = n_params + 1  # parameters + variance
-    if n > k_eff + 1 and rss > 0.0:
-        aic = n * math.log(rss / n) + 2.0 * k_eff
-        aicc = aic + (2.0 * k_eff * (k_eff + 1.0)) / (n - k_eff - 1.0)
-    elif n > k_eff + 1 and rss == 0.0:
-        aicc = None
+        aicc: Optional[float] = None
+        k_eff = n_params + 1  # parameters + variance
+        if n > k_eff + 1 and math.isfinite(rss) and rss > 0.0:
+            aic = n * math.log(rss / n) + 2.0 * k_eff
+            aicc = aic + (2.0 * k_eff * (k_eff + 1.0)) / (n - k_eff - 1.0)
+        elif n > k_eff + 1 and rss == 0.0:
+            aicc = None
 
     return {
         "n": n,
@@ -194,31 +197,32 @@ def jacobian_covariance_and_ci(
     n = int(len(residuals))
     p = int(len(params))
     dof = max(n - p, 1)
-    s2 = float(np.sum(residuals * residuals)) / dof
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        s2 = float(np.sum(residuals * residuals)) / dof
 
-    se = np.full(p, np.nan, dtype=np.float64)
-    ci_low = np.full(p, np.nan, dtype=np.float64)
-    ci_high = np.full(p, np.nan, dtype=np.float64)
+        se = np.full(p, np.nan, dtype=np.float64)
+        ci_low = np.full(p, np.nan, dtype=np.float64)
+        ci_high = np.full(p, np.nan, dtype=np.float64)
 
-    if jac.size == 0 or n <= p:
-        return se, ci_low, ci_high
+        if jac.size == 0 or n <= p or not math.isfinite(s2):
+            return se, ci_low, ci_high
 
-    try:
-        # SVD of J = U S V^T => (J^T J)^+ = V S^-2 V^T (same conditioning approach as scipy.optimize.curve_fit)
-        _, s_vals, vt = np.linalg.svd(jac, full_matrices=False)
-        threshold = np.finfo(float).eps * max(jac.shape) * (s_vals[0] if len(s_vals) else 1.0)
-        mask = s_vals > threshold
-        if np.any(mask):
-            vt_m = vt[mask]
-            s_inv2 = 1.0 / (s_vals[mask] ** 2)
-            cov = (vt_m.T * s_inv2) @ vt_m * s2
-            diag = np.diag(cov)
-            se = np.where(diag >= 0.0, np.sqrt(np.maximum(diag, 0.0)), np.nan)
-            t_crit = float(scipy_stats.t.ppf(1.0 - alpha / 2.0, dof))
-            ci_low = params - t_crit * se
-            ci_high = params + t_crit * se
-    except np.linalg.LinAlgError:
-        pass
+        try:
+            # SVD of J = U S V^T => (J^T J)^+ = V S^-2 V^T (same conditioning approach as scipy.optimize.curve_fit)
+            _, s_vals, vt = np.linalg.svd(jac, full_matrices=False)
+            threshold = np.finfo(float).eps * max(jac.shape) * (s_vals[0] if len(s_vals) else 1.0)
+            mask = np.isfinite(s_vals) & (s_vals > threshold)
+            if np.any(mask):
+                vt_m = vt[mask]
+                s_inv2 = 1.0 / (s_vals[mask] ** 2)
+                cov = (vt_m.T * s_inv2) @ vt_m * s2
+                diag = np.diag(cov)
+                se = np.where(np.isfinite(diag) & (diag >= 0.0), np.sqrt(np.maximum(diag, 0.0)), np.nan)
+                t_crit = float(scipy_stats.t.ppf(1.0 - alpha / 2.0, dof))
+                ci_low = params - t_crit * se
+                ci_high = params + t_crit * se
+        except np.linalg.LinAlgError:
+            pass
 
     return se, ci_low, ci_high
 

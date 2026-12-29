@@ -284,147 +284,158 @@ def analyze_plate(
             }
         )
 
-    # Blank subtraction
-    blank_vals = np.array(
-        [w["raw_value"] for w in wells_records if w["role"] == "blank" and w["raw_value"] is not None],
-        dtype=np.float64,
-    )
-    blank_offset = 0.0
-    if blank_method != "none" and len(blank_vals) > 0:
-        blank_offset = float(np.mean(blank_vals)) if blank_method == "mean" else float(np.median(blank_vals))
+    # Blank subtraction, QC metrics, replicate aggregation, and edge-effect check (overflow-safe)
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"), warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        blank_vals = np.array(
+            [w["raw_value"] for w in wells_records if w["role"] == "blank" and w["raw_value"] is not None],
+            dtype=np.float64,
+        )
+        blank_offset = 0.0
+        if blank_method != "none" and len(blank_vals) > 0:
+            blank_offset = float(np.mean(blank_vals)) if blank_method == "mean" else float(np.median(blank_vals))
+            if math.isfinite(blank_offset):
+                for w in wells_records:
+                    if w["raw_value"] is not None:
+                        w["corrected_value"] = safe_float(w["raw_value"] - blank_offset)
+        elif blank_method != "none" and len(blank_vals) == 0:
+            warnings_list.append("No 'blank' wells annotated; skipped blank subtraction.")
+
+        # Populate 2D matrix for heatmap
+        raw_matrix: list[list[Optional[float]]] = [[None for _ in range(n_cols)] for _ in range(n_rows)]
+        corr_matrix: list[list[Optional[float]]] = [[None for _ in range(n_cols)] for _ in range(n_rows)]
+        role_matrix: list[list[str]] = [["empty" for _ in range(n_cols)] for _ in range(n_rows)]
+        label_matrix: list[list[str]] = [[f"{chr(65 + r)}{c + 1:02d}" for c in range(n_cols)] for r in range(n_rows)]
         for w in wells_records:
-            if w["raw_value"] is not None:
-                w["corrected_value"] = safe_float(w["raw_value"] - blank_offset)
-    elif blank_method != "none" and len(blank_vals) == 0:
-        warnings_list.append("No 'blank' wells annotated; skipped blank subtraction.")
+            r, c = w["row_idx"], w["col_idx"]
+            raw_matrix[r][c] = w["raw_value"]
+            corr_matrix[r][c] = w["corrected_value"]
+            role_matrix[r][c] = w["role"]
+            label_matrix[r][c] = f"{w['well']} ({w['role']}: {w['sample_id']})"
 
-    # Populate 2D matrix for heatmap
-    raw_matrix: list[list[Optional[float]]] = [[None for _ in range(n_cols)] for _ in range(n_rows)]
-    corr_matrix: list[list[Optional[float]]] = [[None for _ in range(n_cols)] for _ in range(n_rows)]
-    role_matrix: list[list[str]] = [["empty" for _ in range(n_cols)] for _ in range(n_rows)]
-    label_matrix: list[list[str]] = [[f"{chr(65 + r)}{c + 1:02d}" for c in range(n_cols)] for r in range(n_rows)]
-    for w in wells_records:
-        r, c = w["row_idx"], w["col_idx"]
-        raw_matrix[r][c] = w["raw_value"]
-        corr_matrix[r][c] = w["corrected_value"]
-        role_matrix[r][c] = w["role"]
-        label_matrix[r][c] = f"{w['well']} ({w['role']}: {w['sample_id']})"
-
-    # Z'-factor (Zhang 1999) and SSMD (Zhang 2007) from pos_ctrl & neg_ctrl
-    pos_vals = np.array(
-        [w["corrected_value"] for w in wells_records if w["role"] == "pos_ctrl" and w["corrected_value"] is not None],
-        dtype=np.float64,
-    )
-    neg_vals = np.array(
-        [w["corrected_value"] for w in wells_records if w["role"] == "neg_ctrl" and w["corrected_value"] is not None],
-        dtype=np.float64,
-    )
-
-    z_prime: Optional[float] = None
-    robust_z_prime: Optional[float] = None
-    ssmd_qc: Optional[float] = None
-    signal_to_background: Optional[float] = None
-    if len(pos_vals) >= 2 and len(neg_vals) >= 2:
-        mu_p, sd_p = float(np.mean(pos_vals)), float(np.std(pos_vals, ddof=1))
-        mu_n, sd_n = float(np.mean(neg_vals)), float(np.std(neg_vals, ddof=1))
-        diff = abs(mu_p - mu_n)
-        if diff > 1e-12:
-            z_prime = safe_float(1.0 - (3.0 * (sd_p + sd_n)) / diff)
-        denom_ssmd = math.sqrt(sd_p * sd_p + sd_n * sd_n)
-        if denom_ssmd > 1e-12:
-            ssmd_qc = safe_float((mu_p - mu_n) / denom_ssmd)
-        if abs(mu_n) > 1e-12:
-            signal_to_background = safe_float(mu_p / mu_n)
-
-        med_p = float(np.median(pos_vals))
-        med_n = float(np.median(neg_vals))
-        mad_p = float(np.median(np.abs(pos_vals - med_p))) * 1.4826
-        mad_n = float(np.median(np.abs(neg_vals - med_n))) * 1.4826
-        if abs(med_p - med_n) > 1e-12:
-            robust_z_prime = safe_float(1.0 - (3.0 * (mad_p + mad_n)) / abs(med_p - med_n))
-
-    # Replicate aggregation (%CV & per-sample SSMD vs negative controls)
-    neg_mu_ref = float(np.mean(neg_vals)) if len(neg_vals) >= 2 else None
-    neg_sd_ref = float(np.std(neg_vals, ddof=1)) if len(neg_vals) >= 2 else None
-
-    w_df = pd.DataFrame(wells_records)
-    replicates: list[dict[str, Any]] = []
-    for (role, group, sid), grp in w_df.groupby(["role", "group", "sample_id"], sort=False):
-        if role == "empty":
-            continue
-        vals = grp["corrected_value"].dropna().to_numpy(dtype=np.float64)
-        mean_v = float(np.mean(vals)) if len(vals) else None
-        sd_v = float(np.std(vals, ddof=1)) if len(vals) >= 2 else None
-        cv_v = (100.0 * sd_v / abs(mean_v)) if (sd_v is not None and mean_v is not None and abs(mean_v) > 1e-12) else None
-        sample_ssmd: Optional[float] = None
-        if role == "sample" and mean_v is not None and neg_mu_ref is not None and neg_sd_ref is not None:
-            s_var = (sd_v * sd_v) if sd_v is not None else (neg_sd_ref * neg_sd_ref)
-            denom = math.sqrt(s_var + neg_sd_ref * neg_sd_ref)
-            if denom > 1e-12:
-                sample_ssmd = safe_float((mean_v - neg_mu_ref) / denom)
-        replicates.append(
-            {
-                "role": str(role),
-                "group": str(group),
-                "sample_id": str(sid),
-                "n": int(len(vals)),
-                "mean": safe_float(mean_v),
-                "sd": safe_float(sd_v),
-                "cv_pct": safe_float(cv_v),
-                "cv_flagged": bool(cv_v is not None and cv_v > cv_flag_pct),
-                "ssmd": sample_ssmd,
-                "hit_tier": _classify_ssmd_hit(sample_ssmd) if role == "sample" else None,
-            }
+        # Z'-factor (Zhang 1999) and SSMD (Zhang 2007) from pos_ctrl & neg_ctrl
+        pos_vals = np.array(
+            [w["corrected_value"] for w in wells_records if w["role"] == "pos_ctrl" and w["corrected_value"] is not None],
+            dtype=np.float64,
+        )
+        neg_vals = np.array(
+            [w["corrected_value"] for w in wells_records if w["role"] == "neg_ctrl" and w["corrected_value"] is not None],
+            dtype=np.float64,
         )
 
-    # Edge-effect check (perimeter vs interior non-empty wells)
-    edge_vals = np.array(
-        [w["corrected_value"] for w in wells_records if w["is_edge"] and w["role"] != "empty" and w["corrected_value"] is not None],
-        dtype=np.float64,
-    )
-    interior_vals = np.array(
-        [w["corrected_value"] for w in wells_records if (not w["is_edge"]) and w["role"] != "empty" and w["corrected_value"] is not None],
-        dtype=np.float64,
-    )
-    edge_count_total = 2 * n_rows + 2 * n_cols - 4
-    interior_count_total = n_rows * n_cols - edge_count_total
+        z_prime: Optional[float] = None
+        robust_z_prime: Optional[float] = None
+        ssmd_qc: Optional[float] = None
+        signal_to_background: Optional[float] = None
+        if len(pos_vals) >= 2 and len(neg_vals) >= 2:
+            mu_p, sd_p = float(np.mean(pos_vals)), float(np.std(pos_vals, ddof=1))
+            mu_n, sd_n = float(np.mean(neg_vals)), float(np.std(neg_vals, ddof=1))
+            diff = abs(mu_p - mu_n)
+            if math.isfinite(diff) and diff > 1e-12:
+                z_prime = safe_float(1.0 - (3.0 * (sd_p + sd_n)) / diff)
+            denom_ssmd = math.sqrt(sd_p * sd_p + sd_n * sd_n) if (math.isfinite(sd_p) and math.isfinite(sd_n)) else float("nan")
+            if math.isfinite(denom_ssmd) and denom_ssmd > 1e-12:
+                ssmd_qc = safe_float((mu_p - mu_n) / denom_ssmd)
+            if math.isfinite(mu_n) and abs(mu_n) > 1e-12:
+                signal_to_background = safe_float(mu_p / mu_n)
 
-    edge_effect: dict[str, Any] = {
-        "plate_edge_wells_capacity": edge_count_total,
-        "plate_interior_wells_capacity": interior_count_total,
-        "n_edge": int(len(edge_vals)),
-        "n_interior": int(len(interior_vals)),
-        "mean_edge": safe_float(float(np.mean(edge_vals))) if len(edge_vals) else None,
-        "mean_interior": safe_float(float(np.mean(interior_vals))) if len(interior_vals) else None,
-        "pct_drift": None,
-        "welch_t": None,
-        "welch_p": None,
-        "mwu_u": None,
-        "mwu_p": None,
-        "edge_effect_detected": False,
-    }
-    if len(edge_vals) >= 2 and len(interior_vals) >= 2:
-        me, mi = float(np.mean(edge_vals)), float(np.mean(interior_vals))
-        if abs(mi) > 1e-12:
-            edge_effect["pct_drift"] = safe_float(100.0 * (me - mi) / abs(mi))
-        if float(np.ptp(edge_vals)) > 0.0 or float(np.ptp(interior_vals)) > 0.0:
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore", RuntimeWarning)
+            med_p = float(np.median(pos_vals))
+            med_n = float(np.median(neg_vals))
+            mad_p = float(np.median(np.abs(pos_vals - med_p))) * 1.4826
+            mad_n = float(np.median(np.abs(neg_vals - med_n))) * 1.4826
+            if math.isfinite(abs(med_p - med_n)) and abs(med_p - med_n) > 1e-12:
+                robust_z_prime = safe_float(1.0 - (3.0 * (mad_p + mad_n)) / abs(med_p - med_n))
+
+        # Replicate aggregation (%CV & per-sample SSMD vs negative controls)
+        neg_mu_ref = safe_float(float(np.mean(neg_vals))) if len(neg_vals) >= 2 else None
+        neg_sd_ref = safe_float(float(np.std(neg_vals, ddof=1))) if len(neg_vals) >= 2 else None
+
+        w_df = pd.DataFrame(wells_records)
+        replicates: list[dict[str, Any]] = []
+        for (role, group, sid), grp in w_df.groupby(["role", "group", "sample_id"], sort=False):
+            if role == "empty":
+                continue
+            vals = grp["corrected_value"].dropna().to_numpy(dtype=np.float64)
+            mean_v = safe_float(float(np.mean(vals))) if len(vals) else None
+            sd_v = safe_float(float(np.std(vals, ddof=1))) if len(vals) >= 2 else None
+            cv_v = (
+                safe_float(100.0 * sd_v / abs(mean_v))
+                if (sd_v is not None and mean_v is not None and abs(mean_v) > 1e-12)
+                else None
+            )
+            sample_ssmd: Optional[float] = None
+            if role == "sample" and mean_v is not None and neg_mu_ref is not None and neg_sd_ref is not None:
+                s_var = (sd_v * sd_v) if sd_v is not None else (neg_sd_ref * neg_sd_ref)
+                denom_sq = s_var + neg_sd_ref * neg_sd_ref
+                denom = math.sqrt(denom_sq) if (math.isfinite(denom_sq) and denom_sq >= 0.0) else float("nan")
+                if math.isfinite(denom) and denom > 1e-12:
+                    sample_ssmd = safe_float((mean_v - neg_mu_ref) / denom)
+            replicates.append(
+                {
+                    "role": str(role),
+                    "group": str(group),
+                    "sample_id": str(sid),
+                    "n": int(len(vals)),
+                    "mean": mean_v,
+                    "sd": sd_v,
+                    "cv_pct": cv_v,
+                    "cv_flagged": bool(cv_v is not None and cv_v > cv_flag_pct),
+                    "ssmd": sample_ssmd,
+                    "hit_tier": _classify_ssmd_hit(sample_ssmd) if role == "sample" else None,
+                }
+            )
+
+        # Edge-effect check (perimeter vs interior non-empty wells)
+        edge_vals = np.array(
+            [w["corrected_value"] for w in wells_records if w["is_edge"] and w["role"] != "empty" and w["corrected_value"] is not None],
+            dtype=np.float64,
+        )
+        interior_vals = np.array(
+            [w["corrected_value"] for w in wells_records if (not w["is_edge"]) and w["role"] != "empty" and w["corrected_value"] is not None],
+            dtype=np.float64,
+        )
+        edge_count_total = 2 * n_rows + 2 * n_cols - 4
+        interior_count_total = n_rows * n_cols - edge_count_total
+
+        edge_effect: dict[str, Any] = {
+            "plate_edge_wells_capacity": edge_count_total,
+            "plate_interior_wells_capacity": interior_count_total,
+            "n_edge": int(len(edge_vals)),
+            "n_interior": int(len(interior_vals)),
+            "mean_edge": safe_float(float(np.mean(edge_vals))) if len(edge_vals) else None,
+            "mean_interior": safe_float(float(np.mean(interior_vals))) if len(interior_vals) else None,
+            "pct_drift": None,
+            "welch_t": None,
+            "welch_p": None,
+            "mwu_u": None,
+            "mwu_p": None,
+            "edge_effect_detected": False,
+        }
+        if len(edge_vals) >= 2 and len(interior_vals) >= 2:
+            me, mi = float(np.mean(edge_vals)), float(np.mean(interior_vals))
+            if math.isfinite(me) and math.isfinite(mi) and abs(mi) > 1e-12:
+                edge_effect["pct_drift"] = safe_float(100.0 * (me - mi) / abs(mi))
+            if float(np.min(edge_vals)) < float(np.max(edge_vals)) or float(np.min(interior_vals)) < float(np.max(interior_vals)):
                 t_res = scipy_stats.ttest_ind(edge_vals, interior_vals, equal_var=False)
                 u_res = scipy_stats.mannwhitneyu(edge_vals, interior_vals, alternative="two-sided")
-            edge_effect["welch_t"] = safe_float(t_res.statistic)
-            edge_effect["welch_p"] = safe_float(t_res.pvalue)
-            edge_effect["mwu_u"] = safe_float(u_res.statistic)
-            edge_effect["mwu_p"] = safe_float(u_res.pvalue)
-            edge_effect["edge_effect_detected"] = bool(
-                (edge_effect["welch_p"] is not None and edge_effect["welch_p"] < 0.05)
-                or (edge_effect["mwu_p"] is not None and edge_effect["mwu_p"] < 0.05)
-            )
-            if edge_effect["edge_effect_detected"]:
-                warnings_list.append(
-                    f"Potential plate edge effect detected: perimeter mean ({me:.4g}) differs from interior mean ({mi:.4g}), "
-                    f"Welch {format_p_value(edge_effect['welch_p'])}."
+                edge_effect["welch_t"] = safe_float(t_res.statistic)
+                edge_effect["welch_p"] = safe_float(t_res.pvalue)
+                edge_effect["mwu_u"] = safe_float(u_res.statistic)
+                edge_effect["mwu_p"] = safe_float(u_res.pvalue)
+                edge_effect["edge_effect_detected"] = bool(
+                    (edge_effect["welch_p"] is not None and edge_effect["welch_p"] < 0.05)
+                    or (edge_effect["mwu_p"] is not None and edge_effect["mwu_p"] < 0.05)
                 )
+                if edge_effect["edge_effect_detected"] and math.isfinite(me) and math.isfinite(mi):
+                    warnings_list.append(
+                        f"Potential plate edge effect detected: perimeter mean ({me:.4g}) differs from interior mean ({mi:.4g}), "
+                        f"Welch {format_p_value(edge_effect['welch_p'])}."
+                    )
+
+        pos_mean_qc = safe_float(float(np.mean(pos_vals))) if len(pos_vals) else None
+        pos_sd_qc = safe_float(float(np.std(pos_vals, ddof=1))) if len(pos_vals) >= 2 else None
+        neg_mean_qc = safe_float(float(np.mean(neg_vals))) if len(neg_vals) else None
+        neg_sd_qc = safe_float(float(np.std(neg_vals, ddof=1))) if len(neg_vals) >= 2 else None
 
     apa = (
         f"{fmt}-well plate QC ({len(wells_records)} wells): "
@@ -445,10 +456,10 @@ def analyze_plate(
                 "n_pos_ctrl": int(len(pos_vals)),
                 "n_neg_ctrl": int(len(neg_vals)),
                 "n_blank": int(len(blank_vals)),
-                "pos_mean": safe_float(float(np.mean(pos_vals))) if len(pos_vals) else None,
-                "pos_sd": safe_float(float(np.std(pos_vals, ddof=1))) if len(pos_vals) >= 2 else None,
-                "neg_mean": safe_float(float(np.mean(neg_vals))) if len(neg_vals) else None,
-                "neg_sd": safe_float(float(np.std(neg_vals, ddof=1))) if len(neg_vals) >= 2 else None,
+                "pos_mean": pos_mean_qc,
+                "pos_sd": pos_sd_qc,
+                "neg_mean": neg_mean_qc,
+                "neg_sd": neg_sd_qc,
                 "z_prime": z_prime,
                 "z_prime_tier": _classify_z_prime(z_prime),
                 "robust_z_prime": robust_z_prime,
