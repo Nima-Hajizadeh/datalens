@@ -25,6 +25,14 @@ import {
   state,
 } from "./state.js";
 import { updateFilenameBadge, updateRowBadge } from "./table.js";
+import {
+  clearHistory,
+  pushHistoryEntry,
+  redoUniversal,
+  registerTransformHistoryHandlers,
+  undoUniversal,
+  updateUniversalUndoRedoButtons,
+} from "./history.js";
 
 const AST_QUICK_CHIPS = [
   { label: "log2(x+1)", snippet: "log2(col + 1)" },
@@ -44,6 +52,27 @@ let clusterState = {
   canonicalOverrides: new Map(),
 };
 let transformEventsBound = false;
+let transformRenderPending = false;
+
+function isTransformUiVisible() {
+  const sidebar = byId("sidebar");
+  return Boolean(sidebar && !sidebar.classList.contains("collapsed"));
+}
+
+function updateRailStepsBadge() {
+  const badge = byId("rail-steps-badge");
+  if (!badge) {
+    return;
+  }
+  const activeCount = state.stepCursor || 0;
+  if (!state.datasetId || activeCount <= 0) {
+    badge.hidden = true;
+    badge.textContent = "";
+  } else {
+    badge.textContent = String(activeCount);
+    badge.hidden = false;
+  }
+}
 
 function getNumericColumns() {
   return (state.columns || []).filter((c) => c.type === "numeric").map((c) => c.name);
@@ -57,16 +86,10 @@ function getAllColumns() {
   return (state.columns || []).map((c) => c.name);
 }
 
-/** Update toolbar Undo/Redo button states from central state. */
+/** Update toolbar Undo/Redo button states from unified history + transform state. */
 export function updateUndoRedoButtons() {
-  const btnUndo = byId("btn-undo");
-  const btnRedo = byId("btn-redo");
-  if (btnUndo) {
-    btnUndo.disabled = !state.datasetId || !state.canUndo;
-  }
-  if (btnRedo) {
-    btnRedo.disabled = !state.datasetId || !state.canRedo;
-  }
+  updateUniversalUndoRedoButtons();
+  updateRailStepsBadge();
 }
 
 /** Synchronize a transform API response ({ dataset, history, step_cursor, can_undo, can_redo, warnings }). */
@@ -154,7 +177,18 @@ export async function applyTransformStep(op, params, label = "") {
     if (res.aborted || !res.data) {
       return null;
     }
-    syncTransformMutation(res.data, `Applied transform: ${label || op}.`);
+    const stepLabel = label || op;
+    syncTransformMutation(res.data, `Applied transform: ${stepLabel}.`);
+    pushHistoryEntry({
+      domain: "transform",
+      label: stepLabel,
+      undo: async () => {
+        await undoTransform();
+      },
+      redo: async () => {
+        await redoTransform();
+      },
+    });
     return res.data;
   } catch (err) {
     if (!err.handled) {
@@ -226,6 +260,7 @@ export async function deleteTransformStep(stepIndex) {
     if (res.aborted || !res.data) {
       return null;
     }
+    clearHistory(["transform"]);
     syncTransformMutation(res.data, `Removed step #${stepIndex + 1}.`);
     return res.data;
   } catch (err) {
@@ -254,6 +289,7 @@ export async function rollbackToStep(cursor) {
     if (res.aborted || !res.data) {
       return null;
     }
+    clearHistory(["transform"]);
     syncTransformMutation(
       res.data,
       cursor === 0 ? "Rolled back to original raw data." : `Rolled back to step #${cursor}.`
@@ -319,6 +355,7 @@ export async function applyTransformRecipeFile(file) {
     if (res.aborted || !res.data) {
       return;
     }
+    clearHistory(["transform"]);
     syncTransformMutation(res.data, "Applied JSON transform recipe.");
   } catch (err) {
     if (!err.handled) {
@@ -1032,13 +1069,18 @@ export function bindTransformEvents() {
   }
   transformEventsBound = true;
 
+  registerTransformHistoryHandlers({
+    undo: undoTransform,
+    redo: redoTransform,
+  });
+
   const btnUndo = byId("btn-undo");
   if (btnUndo) {
-    btnUndo.addEventListener("click", () => undoTransform());
+    btnUndo.addEventListener("click", () => undoUniversal());
   }
   const btnRedo = byId("btn-redo");
   if (btnRedo) {
-    btnRedo.addEventListener("click", () => redoTransform());
+    btnRedo.addEventListener("click", () => redoUniversal());
   }
   const btnExportRecipe = byId("btn-export-recipe");
   if (btnExportRecipe) {
@@ -1060,14 +1102,41 @@ export function bindTransformEvents() {
     });
   }
 
+  const drawer = byId("transform-drawer");
+  if (drawer) {
+    drawer.addEventListener("toggle", () => {
+      if (drawer.open && transformRenderPending) {
+        transformRenderPending = false;
+        renderTransformPanel();
+        renderStepHistory();
+      }
+    });
+  }
+
+  on("sidebar-opened", () => {
+    if (transformRenderPending) {
+      transformRenderPending = false;
+      renderTransformPanel();
+      renderStepHistory();
+    }
+  });
+
   on("dataset-loaded", () => {
     clusterState.clusters = [];
-    renderTransformPanel();
+    if (isTransformUiVisible()) {
+      transformRenderPending = false;
+      renderTransformPanel();
+    } else {
+      transformRenderPending = true;
+      clearChildren(byId("transform-builder-content"));
+    }
     refreshStepHistory();
   });
 
   on("dataset-cleared", () => {
     clusterState.clusters = [];
+    transformRenderPending = false;
+    clearHistory();
     renderTransformPanel();
     renderStepHistory();
     updateUndoRedoButtons();

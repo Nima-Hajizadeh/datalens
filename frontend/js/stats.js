@@ -59,7 +59,81 @@ const statsFormState = {
   previousSpec: null,
 };
 
+const STATS_HELP_GUIDES = Object.freeze({
+  welch_t: {
+    answers: "Does the average value differ between two independent groups without assuming equal spread?",
+    needs: "1 grouping column (2 groups) + 1 numeric measurement column.",
+    read: "Check exact p-value, Hedges' g effect size, and 95% CI. If normality fails, click the 1-click Mann–Whitney fallback.",
+  },
+  student_t: {
+    answers: "Does the mean differ between two independent groups assuming equal variance?",
+    needs: "1 grouping column (2 groups) + 1 numeric measurement column.",
+    read: "Verify Levene's variance check is PASS; if violated, switch to Welch's t-test.",
+  },
+  mann_whitney: {
+    answers: "Does one independent group tend to have higher values than another (non-parametric rank test)?",
+    needs: "1 grouping column (2 groups) + 1 numeric measurement column.",
+    read: "Safe for skewed data or outliers. Look at rank-biserial r effect size and group medians/IQR.",
+  },
+  paired_t: {
+    answers: "Did measurements change on average between two matched columns (e.g., before vs. after)?",
+    needs: "2 numeric columns measured on the same subjects/samples (row-aligned).",
+    read: "Look at mean paired difference, Cohen's dz, and the normality check of paired differences.",
+  },
+  wilcoxon: {
+    answers: "Is there a consistent directional shift between two paired numeric columns (non-parametric)?",
+    needs: "2 numeric columns measured on the same subjects/samples.",
+    read: "Ideal when paired differences are skewed. Reports matched-pairs rank-biserial correlation.",
+  },
+  anova: {
+    answers: "Do means differ across 3 or more independent groups, and which specific pairs differ?",
+    needs: "1 grouping column (3+ groups) + 1 numeric measurement column.",
+    read: "Look at the omnibus F-test, eta-squared effect size, and Tukey HSD post-hoc pairwise table.",
+  },
+  welch_anova: {
+    answers: "Do means differ across 3+ groups when group variances are unequal?",
+    needs: "1 grouping column (3+ groups) + 1 numeric measurement column.",
+    read: "Robust to unequal spread/sizes; check Games–Howell post-hoc adjusted p-values for pair differences.",
+  },
+  kruskal: {
+    answers: "Do distributions differ across 3 or more independent groups without assuming normality?",
+    needs: "1 grouping column (3+ groups) + 1 numeric measurement column.",
+    read: "Non-parametric alternative to ANOVA. Check epsilon-squared and Dunn's adjusted pairwise p-values.",
+  },
+  chi_square: {
+    answers: "Are two categorical variables associated (e.g., treatment arm vs. response outcome)?",
+    needs: "2 categorical columns forming a contingency count table.",
+    read: "Check Cramér's V strength of association. If any expected cell count < 5, click the 1-click Fisher's Exact fallback.",
+  },
+  fisher_exact: {
+    answers: "Is there an exact association between two categorical variables (safe for small/sparse counts)?",
+    needs: "2 categorical columns (exact 2×2 odds ratio, or Monte Carlo r×c).",
+    read: "Look at exact p-value and Odds Ratio with 95% CI (for 2×2 tables).",
+  },
+  pearson: {
+    answers: "How strong is the linear relationship between two numeric columns?",
+    needs: "2 numeric columns.",
+    read: "r ranges from -1 to +1 (R² = variance explained). Inspect Fisher-z 95% CI; use Spearman if monotonic/skewed.",
+  },
+  spearman: {
+    answers: "How strong is the monotonic rank relationship between two numeric columns?",
+    needs: "2 numeric columns.",
+    read: "Robust to outliers and non-linear monotonic trends. Reports Spearman's rho with Bonett–Wright 95% CI.",
+  },
+  batch_correlation: {
+    answers: "Which pairs of numeric features are significantly correlated after multiple-testing adjustment?",
+    needs: "2+ numeric columns (optionally screened against 1 target column).",
+    read: "Sort/scan p_adj (Benjamini–Hochberg FDR q-value) to control false discoveries across many comparisons.",
+  },
+  batch_group: {
+    answers: "Which numeric features differ significantly across groups after FDR correction?",
+    needs: "1 grouping column + 2+ numeric outcome columns.",
+    read: "Screens every selected column with your chosen base test and reports adjusted p_adj (FDR/Bonferroni).",
+  },
+});
+
 let statsEventsBound = false;
+let statsBuilderDirty = false;
 
 function getNumericColumns() {
   return (state.columns || []).filter((c) => c.type === "numeric").map((c) => c.name);
@@ -76,28 +150,48 @@ function getAllColumns() {
   return (state.columns || []).map((c) => c.name);
 }
 
+function findPreferredColumn(cols, patterns) {
+  for (const pat of patterns) {
+    const hit = cols.find((c) => pat.test(c));
+    if (hit) {
+      return hit;
+    }
+  }
+  return "";
+}
+
 function initStatsDefaultsForDataset() {
   const numCols = getNumericColumns();
   const catCols = getCategoricalColumns();
   const allCols = getAllColumns();
 
+  const preferredGroup =
+    findPreferredColumn(catCols, [/^(group|category|condition|treatment|arm|cohort|strain|class)$/i, /group|cat|cond|treat/i]) ||
+    catCols[0] ||
+    allCols[0] ||
+    "";
+  const preferredValue =
+    findPreferredColumn(numCols, [/^(score|value|expression_level|expression|response|intensity|viability|signal)$/i, /score|expr|val|resp|signal/i]) ||
+    numCols[0] ||
+    "";
+
   if (!catCols.includes(statsFormState.groupCol)) {
-    statsFormState.groupCol = catCols[0] || allCols[0] || "";
+    statsFormState.groupCol = preferredGroup;
   }
   if (!numCols.includes(statsFormState.valueCol)) {
-    statsFormState.valueCol = numCols[0] || "";
+    statsFormState.valueCol = preferredValue;
   }
   if (!numCols.includes(statsFormState.colA)) {
-    statsFormState.colA = numCols[0] || "";
+    statsFormState.colA = preferredValue || numCols[0] || "";
   }
   if (!numCols.includes(statsFormState.colB)) {
-    statsFormState.colB = numCols[1] || numCols[0] || "";
+    statsFormState.colB = numCols.find((c) => c !== statsFormState.colA) || numCols[0] || "";
   }
   if (!catCols.includes(statsFormState.rowCol)) {
-    statsFormState.rowCol = catCols[0] || allCols[0] || "";
+    statsFormState.rowCol = preferredGroup;
   }
   if (!catCols.includes(statsFormState.colCol)) {
-    statsFormState.colCol = catCols[1] || catCols[0] || allCols[1] || allCols[0] || "";
+    statsFormState.colCol = catCols.find((c) => c !== statsFormState.rowCol) || catCols[0] || allCols[1] || allCols[0] || "";
   }
   statsFormState.groupsText = "";
   statsFormState.targetCol = "";
@@ -579,6 +673,22 @@ export function renderStatsBuilder() {
     onClick: () => runSelectedStatsTest(),
   });
   container.appendChild(el("div", { className: "stats-run-row" }, [runBtn]));
+
+  // Plain-Language Analysis Help Card beside every test (V3-08)
+  const guide = STATS_HELP_GUIDES[testType];
+  if (guide) {
+    container.appendChild(
+      el("details", { className: "analysis-help-card", open: true }, [
+        el("summary", { className: "analysis-help-summary", text: "Plain-Language Guide" }),
+        el("div", { className: "analysis-help-body" }, [
+          el("p", { className: "analysis-help-row" }, [el("strong", { text: "What it answers: " }), guide.answers]),
+          el("p", { className: "analysis-help-row" }, [el("strong", { text: "Required data: " }), guide.needs]),
+          el("p", { className: "analysis-help-row" }, [el("strong", { text: "How to read: " }), guide.read]),
+        ]),
+      ])
+    );
+  }
+  statsBuilderDirty = false;
 }
 
 export function renderStatsResult(result) {
@@ -972,14 +1082,27 @@ export function bindStatsEvents() {
   on("dataset-loaded", () => {
     statsFormState.previousSpec = null;
     state.lastStatsResult = null;
-    renderStatsBuilder();
+    initStatsDefaultsForDataset();
+    if (state.activeTab === "stats") {
+      renderStatsBuilder();
+    } else {
+      statsBuilderDirty = true;
+      clearChildren(byId("stats-controls"));
+    }
     renderStatsResult(null);
+  });
+
+  on("tab-activated", (tab) => {
+    if (tab === "stats" && (statsBuilderDirty || (byId("stats-controls") && byId("stats-controls").childElementCount === 0))) {
+      renderStatsBuilder();
+    }
   });
 
   on("dataset-cleared", () => {
     statsFormState.previousSpec = null;
     state.lastStatsResult = null;
     state.lastStatsSpec = null;
+    statsBuilderDirty = false;
     renderStatsBuilder();
     renderStatsResult(null);
   });

@@ -112,8 +112,10 @@ export const state = {
   hiddenColumns: new Set(),
   selectedColumn: null,
 
-  // Workspace tabs, theme & analysis panels
+  // Workspace tabs, side panels, theme & analysis panels
   activeTab: "table",
+  activeSidePanel: null,
+  pendingTaskWorkflow: null,
   theme: "dark",
   chartSettings: {},
   composerPanels: [],

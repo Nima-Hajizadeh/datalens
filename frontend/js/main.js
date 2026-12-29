@@ -1,8 +1,11 @@
 /**
- * DataLens v2 — Unified Application Entry Point & Cross-Module Coordinator.
+ * DataLens v3 — Unified Application Entry Point & Cross-Module Coordinator.
  *
- * Orchestrates all 14 native ES modules cleanly with zero build step,
- * preserving 100% of v1 window.DataLens / window.DataLensState contracts.
+ * Orchestrates all native ES modules with zero build step:
+ *  - Minimalist shell (44px top bar <= 6 controls, 48px icon rail, on-demand side drawer)
+ *  - Task-organized Start Screen (5 guided scientific workflows)
+ *  - Strictly 1 API request per filter change when side panels are closed
+ *  - Universal Undo/Redo history & 100% v1/v2 window.DataLens contracts
  */
 
 import {
@@ -14,6 +17,7 @@ import {
 } from "./api.js";
 import { isBrowserMode, onPyodideStatus, warmupPyodide } from "./pyodide_client.js";
 import {
+  applyChartConfig,
   initCharts,
   onLayoutResized,
   vizState,
@@ -32,6 +36,7 @@ import {
   showToast,
 } from "./dom.js";
 import {
+  addFilterRule,
   bindFilterEvents,
   cancelPendingFilterRefresh,
   fetchQuickFacets,
@@ -39,6 +44,14 @@ import {
   renderQuickFacets,
   updateLogicButtons,
 } from "./filters.js";
+import {
+  clearHistory,
+  getHistorySummary,
+  pushHistoryEntry,
+  redoUniversal,
+  undoUniversal,
+  updateUniversalUndoRedoButtons,
+} from "./history.js";
 import { bindProjectEvents, closeExportMenu } from "./project.js";
 import { bindQualityEvents, updateQualityBadge } from "./quality.js";
 import {
@@ -49,9 +62,10 @@ import {
   on,
   state,
 } from "./state.js";
-import { bindStatsEvents } from "./stats.js";
+import { bindStatsEvents, runSelectedStatsTest, selectStatsTest } from "./stats.js";
 import {
   bindTableEvents,
+  closeColumnContextMenu,
   closeColumnsPopover,
   fetchColumnProfiles,
   fetchColumnStats,
@@ -64,6 +78,7 @@ import {
   updateRowBadge,
 } from "./table.js";
 import {
+  applyTransformStep,
   bindTransformEvents,
   renderStepHistory,
   renderTransformPanel,
@@ -71,17 +86,141 @@ import {
 } from "./transforms.js";
 import {
   bindUploadEvents,
+  loadSampleDataset,
   setWorkspaceControlsEnabled,
 } from "./upload.js";
-import { bindUxEvents, initSavedTheme } from "./ux.js";
+import { bindUxEvents, initSavedTheme, startInteractiveTour } from "./ux.js";
 
-const WORKSPACE_TABS = ["table", "quality", "stats", "visualize", "composer"];
+const WORKSPACE_TABS = ["table", "visualize", "stats", "quality", "composer"];
+const SPARKLINE_AUTO_MAX_COLS = 50;
+
+const PANEL_TITLES = {
+  filters: "Filters & Quick Facets",
+  inspector: "Column Inspector",
+  transforms: "Transforms & History",
+};
+
+const stalePanels = {
+  table: false,
+  inspector: false,
+  facets: false,
+  profiles: false,
+};
+
+// === Sidebar / On-Demand Drawer Controller (Closed by Default — V3-05) ===
+
+export function isSidebarOpen() {
+  const sidebar = byId("sidebar");
+  return Boolean(sidebar && !sidebar.classList.contains("collapsed"));
+}
+
+function isFacetsDrawerOpen() {
+  const drawer = byId("facets-drawer");
+  return Boolean(drawer && drawer.open);
+}
+
+function syncRailPanelButtons(open, activePanel) {
+  const btnToggle = byId("btn-toggle-sidebar");
+  if (btnToggle) {
+    btnToggle.setAttribute("aria-expanded", String(open));
+    btnToggle.classList.toggle("is-panel-active", open && !activePanel);
+  }
+  const drawerTitle = byId("drawer-title");
+  if (drawerTitle) {
+    drawerTitle.textContent = (open && activePanel && PANEL_TITLES[activePanel]) || "Tools & Filters";
+  }
+  for (const panelId of ["filters", "inspector", "transforms"]) {
+    const btn = byId(`rail-panel-${panelId}`);
+    if (btn) {
+      const active = open && activePanel === panelId;
+      btn.classList.toggle("is-panel-active", active);
+      btn.setAttribute("aria-pressed", String(active));
+    }
+  }
+}
+
+function flushStaleSidebarPanels(options = {}) {
+  if (!state.datasetId || !isSidebarOpen()) {
+    return;
+  }
+  if (stalePanels.inspector) {
+    stalePanels.inspector = false;
+    renderInspectorColumnSelector();
+    if (!options.skipInspectorFetch) {
+      fetchColumnStats();
+    }
+  }
+  if (stalePanels.facets && isFacetsDrawerOpen()) {
+    stalePanels.facets = false;
+    fetchQuickFacets();
+  }
+  if (stalePanels.profiles && state.showSparklines && state.columns.length <= SPARKLINE_AUTO_MAX_COLS) {
+    stalePanels.profiles = false;
+    fetchColumnProfiles();
+  }
+}
+
+export function setSidebarOpen(open, focusPanel = null, options = {}) {
+  const sidebar = byId("sidebar");
+  if (!sidebar) {
+    return;
+  }
+  const willOpen = Boolean(open);
+  sidebar.classList.toggle("collapsed", !willOpen);
+  state.activeSidePanel = willOpen ? (focusPanel || state.activeSidePanel || "filters") : null;
+  syncRailPanelButtons(willOpen, state.activeSidePanel);
+
+  if (willOpen) {
+    if (focusPanel === "filters") {
+      const facets = byId("facets-drawer");
+      if (facets) facets.open = true;
+      byId("filter-section")?.scrollIntoView({ block: "nearest" });
+    } else if (focusPanel === "inspector") {
+      byId("column-inspector")?.scrollIntoView({ block: "nearest" });
+    } else if (focusPanel === "transforms") {
+      const drawer = byId("transform-drawer");
+      if (drawer) drawer.open = true;
+      byId("transform-drawer")?.scrollIntoView({ block: "nearest" });
+    }
+    emit("sidebar-opened", { panel: state.activeSidePanel });
+    flushStaleSidebarPanels(options);
+  }
+
+  window.setTimeout(() => {
+    emit("layout-resized", { collapsed: !willOpen });
+    onLayoutResized();
+  }, 200);
+}
+
+export function openSidePanel(panelName) {
+  if (!PANEL_TITLES[panelName]) {
+    setSidebarOpen(true, null);
+    return;
+  }
+  if (isSidebarOpen() && state.activeSidePanel === panelName) {
+    setSidebarOpen(false, null);
+    return;
+  }
+  setSidebarOpen(true, panelName);
+}
+
+function toggleSidebar() {
+  setSidebarOpen(!isSidebarOpen(), null);
+}
 
 // === Workspace Tab Switching with ARIA Keyboard Navigation ===
 
 export function switchTab(tabName) {
   const target = WORKSPACE_TABS.includes(tabName) ? tabName : "table";
   state.activeTab = target;
+
+  // Ensure active workspace is shown if returning from Start Screen with loaded dataset
+  if (state.datasetId) {
+    const empty = byId("empty-state");
+    const ws = byId("dataset-workspace");
+    if (empty) empty.hidden = true;
+    if (ws) ws.hidden = false;
+  }
 
   for (const name of WORKSPACE_TABS) {
     const isActive = name === target;
@@ -95,6 +234,11 @@ export function switchTab(tabName) {
     if (panel) {
       panel.hidden = !isActive;
     }
+  }
+
+  if (target === "table" && stalePanels.table && state.datasetId) {
+    stalePanels.table = false;
+    fetchTablePage();
   }
 
   emit("tab-activated", target);
@@ -116,9 +260,9 @@ function bindWorkspaceTabs() {
         return;
       }
       let nextIdx = -1;
-      if (evt.key === "ArrowRight") {
+      if (evt.key === "ArrowRight" || evt.key === "ArrowDown") {
         nextIdx = (idx + 1) % WORKSPACE_TABS.length;
-      } else if (evt.key === "ArrowLeft") {
+      } else if (evt.key === "ArrowLeft" || evt.key === "ArrowUp") {
         nextIdx = (idx - 1 + WORKSPACE_TABS.length) % WORKSPACE_TABS.length;
       } else if (evt.key === "Home") {
         nextIdx = 0;
@@ -138,6 +282,35 @@ function bindWorkspaceTabs() {
   }
 }
 
+// === Top-Bar More (⋯) Overflow Menu ===
+
+function closeTopbarMoreMenu() {
+  const menu = byId("topbar-more-menu");
+  const btn = byId("btn-topbar-more");
+  if (menu) menu.hidden = true;
+  if (btn) btn.setAttribute("aria-expanded", "false");
+}
+
+function toggleTopbarMoreMenu() {
+  const menu = byId("topbar-more-menu");
+  const btn = byId("btn-topbar-more");
+  if (!menu || !btn) {
+    return;
+  }
+  const willOpen = menu.hidden;
+  closeExportMenu();
+  closeColumnsPopover();
+  closeColumnContextMenu();
+  if (willOpen) {
+    const rect = btn.getBoundingClientRect();
+    menu.style.top = `${Math.round(rect.bottom + 4)}px`;
+    menu.style.right = `${Math.max(8, Math.round(window.innerWidth - rect.right))}px`;
+    menu.style.left = "auto";
+  }
+  menu.hidden = !willOpen;
+  btn.setAttribute("aria-expanded", String(willOpen));
+}
+
 // === Composer Panel Count Badge ===
 
 function updateComposerBadge() {
@@ -155,32 +328,150 @@ function updateComposerBadge() {
   }
 }
 
-// === Coordinated Multi-View Refresh ===
+// === Coordinated Multi-View Refresh (Strictly 1 API Request When Panels Closed) ===
 
-export function refreshAllViews() {
+export function refreshAllViews(reason = "filter") {
   if (!state.datasetId) {
     return;
   }
-  fetchTablePage();
-  fetchColumnStats();
-  fetchColumnProfiles();
-  fetchQuickFacets();
+
+  const sidebarOpen = isSidebarOpen();
+  const isLoad = reason === "load";
+
+  if (isLoad || state.activeTab !== "visualize") {
+    stalePanels.table = false;
+    fetchTablePage();
+  } else {
+    stalePanels.table = true;
+  }
+
+  if (sidebarOpen) {
+    stalePanels.inspector = false;
+    fetchColumnStats();
+    if (isFacetsDrawerOpen()) {
+      stalePanels.facets = false;
+      fetchQuickFacets();
+    } else {
+      stalePanels.facets = true;
+    }
+    if (state.showSparklines && state.columns.length <= SPARKLINE_AUTO_MAX_COLS) {
+      stalePanels.profiles = false;
+      fetchColumnProfiles();
+    } else {
+      stalePanels.profiles = true;
+    }
+  } else {
+    stalePanels.inspector = true;
+    stalePanels.facets = true;
+    if (isLoad && state.showSparklines && state.columns.length <= SPARKLINE_AUTO_MAX_COLS) {
+      // Load lightweight header sparklines once on small/medium datasets (<=50 cols);
+      // NEVER fire /profiles on filter change while panels are closed (Target 7: 1 request!).
+      stalePanels.profiles = false;
+      fetchColumnProfiles();
+    } else {
+      stalePanels.profiles = true;
+    }
+  }
 }
 
-// === Sidebar Collapse & Banner Wiring ===
+// === Guided Start Screen Task Workflows (V3-06) ===
 
-function toggleSidebar() {
-  const sidebar = byId("sidebar");
-  const btn = byId("btn-toggle-sidebar");
-  if (!sidebar || !btn) {
+async function executeTaskWorkflow(taskName) {
+  if (!state.datasetId || !taskName) {
     return;
   }
-  const collapsed = sidebar.classList.toggle("collapsed");
-  btn.setAttribute("aria-expanded", String(!collapsed));
-  window.setTimeout(() => {
-    emit("layout-resized", { collapsed });
-    onLayoutResized();
-  }, 200);
+  const numCols = (state.columns || []).filter((c) => c.type === "numeric").map((c) => c.name);
+  const catCols = (state.columns || []).filter((c) => c.type === "categorical");
+
+  if (taskName === "clean-data") {
+    switchTab("quality");
+    setSidebarOpen(true, "transforms");
+    showToast("Clean Data workflow ready — review Gene Guard & Data Quality, or apply non-destructive transforms.", {
+      variant: "success",
+      duration: 4200,
+    });
+  } else if (taskName === "compare-groups") {
+    switchTab("stats");
+    const primaryCat = catCols[0];
+    const testId = primaryCat && primaryCat.unique_count >= 3 ? "anova" : "welch_t";
+    selectStatsTest(testId);
+    await runSelectedStatsTest(testId);
+    showToast("Compare Groups workflow ready — check assumption badges, effect size, and plain-language guide.", {
+      variant: "success",
+      duration: 4200,
+    });
+  } else if (taskName === "find-genes") {
+    switchTab("visualize");
+    const sel = byId("chart-type-select");
+    if (sel) {
+      sel.value = "volcano";
+      sel.dispatchEvent(new Event("change"));
+    }
+    showToast("Find Significant Genes ready — adjust ±log2FC & p cutoffs or export Up/Down hits.", {
+      variant: "success",
+      duration: 4200,
+    });
+  } else if (taskName === "fit-curve") {
+    switchTab("visualize");
+    const xCol = numCols.includes("score") ? "score" : numCols[0] || "";
+    const yCol = numCols.includes("expression_level")
+      ? "expression_level"
+      : numCols[1] || numCols[0] || "";
+    applyChartConfig({
+      chartType: "scatter",
+      scatter: {
+        ...vizState.scatter,
+        x: xCol,
+        x_scale: "linear",
+        y: yCol,
+        y_scale: "linear",
+        regression: true,
+      },
+    });
+    showToast("Curve Fit workflow ready — scatter plot with OLS trendline, equation, and R² enabled.", {
+      variant: "success",
+      duration: 4200,
+    });
+  } else if (taskName === "make-figure") {
+    switchTab("visualize");
+    const chartType = catCols.length > 0 && numCols.length > 0 ? "violin" : "scatter";
+    applyChartConfig({
+      chartType,
+      pubMode: true,
+      violin: {
+        ...vizState.violin,
+        overlay: "raincloud",
+      },
+    });
+    const advPanel = byId("viz-advanced-panel");
+    if (advPanel) {
+      advPanel.open = true;
+    }
+    showToast("Publication Studio active — Okabe–Ito palette, white canvas, and 300/600 DPI journal export ready.", {
+      variant: "success",
+      duration: 4200,
+    });
+  }
+}
+
+async function launchTaskWorkflow(taskName, useSample = false) {
+  if (!taskName) {
+    return;
+  }
+  if (useSample) {
+    state.pendingTaskWorkflow = taskName;
+    const loaded = await loadSampleDataset();
+    if (!loaded) {
+      state.pendingTaskWorkflow = null;
+    }
+    return;
+  }
+  if (state.datasetId) {
+    await executeTaskWorkflow(taskName);
+  } else {
+    state.pendingTaskWorkflow = taskName;
+    byId("btn-upload")?.click();
+  }
 }
 
 function applySavedVisualPrefs() {
@@ -197,39 +488,87 @@ function applySavedVisualPrefs() {
 }
 
 function bindShellEvents() {
-  const btnToggleSidebar = byId("btn-toggle-sidebar");
-  if (btnToggleSidebar) {
-    btnToggleSidebar.addEventListener("click", toggleSidebar);
+  byId("btn-toggle-sidebar")?.addEventListener("click", toggleSidebar);
+  byId("btn-close-drawer")?.addEventListener("click", () => setSidebarOpen(false, null));
+
+  for (const panelName of ["filters", "inspector", "transforms"]) {
+    byId(`rail-panel-${panelName}`)?.addEventListener("click", () => openSidePanel(panelName));
   }
 
-  const btnDismissError = byId("btn-dismiss-error");
-  if (btnDismissError) {
-    btnDismissError.addEventListener("click", clearError);
-  }
+  byId("facets-drawer")?.addEventListener("toggle", () => {
+    if (isFacetsDrawerOpen() && isSidebarOpen() && stalePanels.facets && state.datasetId) {
+      stalePanels.facets = false;
+      fetchQuickFacets();
+    }
+  });
 
-  const btnDismissWarning = byId("btn-dismiss-warning");
-  if (btnDismissWarning) {
-    btnDismissWarning.addEventListener("click", dismissWarnings);
-  }
+  // Topbar More (⋯) menu
+  byId("btn-topbar-more")?.addEventListener("click", (evt) => {
+    evt.stopPropagation();
+    toggleTopbarMoreMenu();
+  });
+  byId("btn-more-tour")?.addEventListener("click", () => {
+    closeTopbarMoreMenu();
+    startInteractiveTour();
+  });
+  byId("btn-more-home")?.addEventListener("click", () => {
+    closeTopbarMoreMenu();
+    const empty = byId("empty-state");
+    const ws = byId("dataset-workspace");
+    if (empty) empty.hidden = false;
+    if (ws) ws.hidden = true;
+  });
+  byId("btn-import-preview")?.addEventListener("click", closeTopbarMoreMenu);
+  byId("btn-load-sample")?.addEventListener("click", closeTopbarMoreMenu);
 
-  const qualityBadge = byId("quality-badge");
-  if (qualityBadge) {
-    qualityBadge.addEventListener("click", () => {
-      if (state.datasetId) {
-        switchTab("quality");
-      }
+  document.addEventListener("click", (evt) => {
+    const moreMenu = byId("topbar-more-menu");
+    const moreBtn = byId("btn-topbar-more");
+    if (moreMenu && !moreMenu.hidden && !moreMenu.contains(evt.target) && (!moreBtn || !moreBtn.contains(evt.target))) {
+      closeTopbarMoreMenu();
+    }
+  });
+  document.addEventListener("keydown", (evt) => {
+    if (evt.key === "Escape") {
+      closeTopbarMoreMenu();
+      closeExportMenu();
+    }
+  });
+
+  // Start Screen 5 guided task buttons
+  for (const btn of document.querySelectorAll(".task-upload-btn")) {
+    btn.addEventListener("click", () => {
+      const task = btn.getAttribute("data-task");
+      launchTaskWorkflow(task, false);
+    });
+  }
+  for (const btn of document.querySelectorAll(".task-sample-btn")) {
+    btn.addEventListener("click", () => {
+      const task = btn.getAttribute("data-task");
+      launchTaskWorkflow(task, true);
     });
   }
 
+  byId("btn-dismiss-error")?.addEventListener("click", clearError);
+  byId("btn-dismiss-warning")?.addEventListener("click", dismissWarnings);
+
+  byId("quality-badge")?.addEventListener("click", () => {
+    if (state.datasetId) {
+      switchTab("quality");
+    }
+  });
+
   // Keep popovers mutually exclusive
-  const btnExportMenu = byId("btn-export-menu");
-  if (btnExportMenu) {
-    btnExportMenu.addEventListener("click", closeColumnsPopover);
-  }
-  const btnColsToggle = byId("btn-columns-toggle");
-  if (btnColsToggle) {
-    btnColsToggle.addEventListener("click", closeExportMenu);
-  }
+  byId("btn-export-menu")?.addEventListener("click", () => {
+    closeColumnsPopover();
+    closeTopbarMoreMenu();
+    closeColumnContextMenu();
+  });
+  byId("btn-columns-toggle")?.addEventListener("click", () => {
+    closeExportMenu();
+    closeTopbarMoreMenu();
+    closeColumnContextMenu();
+  });
 
   // Dismiss autosave notice if shown
   const btnClearAutosave = byId("btn-dismiss-autosave");
@@ -242,22 +581,38 @@ function bindShellEvents() {
   }
 
   window.addEventListener("resize", () => {
+    closeExportMenu();
+    closeTopbarMoreMenu();
+    closeColumnContextMenu();
     emit("layout-resized", null);
   });
 
   // Cross-module event bus bridges
   on("dataset-loaded", () => {
     cancelPendingFilterRefresh();
-    refreshAllViews();
+    clearHistory(["filter", "chart", "plate", "dashboard"]);
+    refreshAllViews("load");
+    if (state.pendingTaskWorkflow) {
+      const nextTask = state.pendingTaskWorkflow;
+      state.pendingTaskWorkflow = null;
+      window.setTimeout(() => {
+        executeTaskWorkflow(nextTask);
+      }, 30);
+    }
   });
 
   on("filters-changed", () => {
-    refreshAllViews();
+    refreshAllViews("filter");
   });
 
   on("dataset-cleared", () => {
     abortAllRequests();
     cancelPendingFilterRefresh();
+    stalePanels.table = false;
+    stalePanels.inspector = false;
+    stalePanels.facets = false;
+    stalePanels.profiles = false;
+    clearHistory();
     renderFilterList();
     renderQuickFacets();
     renderColumnsChecklist();
@@ -275,21 +630,65 @@ function bindShellEvents() {
     switchTab(tabName);
   });
 
+  on("open-side-panel", (payload) => {
+    if (payload && typeof payload === "object") {
+      setSidebarOpen(true, payload.panel || "filters", payload);
+    } else {
+      setSidebarOpen(true, payload || "filters");
+    }
+  });
+
+  on("launch-task", (payload) => {
+    if (payload && payload.task) {
+      launchTaskWorkflow(payload.task, Boolean(payload.useSample));
+    }
+  });
+
   on("composer-changed", updateComposerBadge);
+  on("row-count-updated", updateRowBadge);
 
   on("open-typo-clustering", () => {
     const drawer = byId("transform-drawer");
     if (drawer) {
       drawer.open = true;
     }
-    const sidebar = byId("sidebar");
-    if (sidebar && sidebar.classList.contains("collapsed")) {
-      toggleSidebar();
+    setSidebarOpen(true, "transforms");
+  });
+
+  // Contextual column menu bridges (V3-07)
+  on("quick-filter-column", (payload) => {
+    if (!payload || !payload.column) return;
+    setSidebarOpen(true, "filters");
+    addFilterRule(null, { column: payload.column });
+  });
+
+  on("quick-plot-column", (payload) => {
+    if (!payload || !payload.column) return;
+    switchTab("visualize");
+    if (payload.colType === "numeric") {
+      applyChartConfig({
+        chartType: "histogram",
+        histogram: { ...vizState.histogram, column: payload.column },
+      });
+    } else {
+      applyChartConfig({
+        chartType: "bar",
+        bar: { ...vizState.bar, column: payload.column },
+      });
     }
+  });
+
+  on("quick-transform-column", (payload) => {
+    if (!payload || !payload.column || !payload.preset) return;
+    applyTransformStep(
+      "biotech_preset",
+      { preset: payload.preset, column: payload.column },
+      `Preset ${payload.preset} (${payload.column})`
+    );
   });
 }
 
-// === Global v1/v2 Compatibility Hooks ===
+// === Global v1/v2/v3 Compatibility Hooks ===
 
 function exposeGlobals() {
   window.DataLensState = state;
@@ -309,6 +708,15 @@ function exposeGlobals() {
     extractFilenameStem,
     refreshAllViews,
     switchTab,
+    openSidePanel,
+    setSidebarOpen,
+    history: {
+      pushHistoryEntry,
+      undoUniversal,
+      redoUniversal,
+      clearHistory,
+      getHistorySummary,
+    },
   });
 }
 
@@ -336,8 +744,9 @@ function bootstrap() {
 
   setWorkspaceControlsEnabled(false);
   updateLogicButtons();
-  updateUndoRedoButtons();
+  updateUniversalUndoRedoButtons();
   updateComposerBadge();
+  syncRailPanelButtons(isSidebarOpen(), state.activeSidePanel);
   renderFilterList();
   renderQuickFacets();
   renderTransformPanel();
