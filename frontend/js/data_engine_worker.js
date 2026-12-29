@@ -200,11 +200,16 @@ function parseBodyJson(bodyText, allowEmpty = false) {
     if (allowEmpty) return {};
     throw new EngineError(400, "Request body is empty. Expected a valid JSON payload.");
   }
+  let parsed;
   try {
-    return JSON.parse(String(bodyText));
+    parsed = JSON.parse(String(bodyText));
   } catch (err) {
     throw new EngineError(400, `Malformed JSON request body (${err.message}).`);
   }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new EngineError(400, "Invalid request body: expected a JSON object.");
+  }
+  return parsed;
 }
 
 async function handleRequest(msg) {

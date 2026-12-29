@@ -976,7 +976,149 @@ def test_workspace_crud_lru_eviction_and_snapshot_handoff(js_engine: _EngineHarn
 
 
 # ---------------------------------------------------------------------------
-# 7. Static Security & Hygiene Audit
+# 7. QA Adversarial Regression Tests (BUG-V3-01 .. BUG-V3-05)
+# ---------------------------------------------------------------------------
+
+
+def test_bug_v3_01_non_object_and_null_json_request_bodies_return_400(
+    js_engine: _EngineHarness,
+) -> None:
+    """BUG-V3-01: JSON null / array / string / number bodies must return HTTP 400 (never crash or 200)."""
+    st, ds = js_engine.upload(b"a,b\n1,x\n2,y\n", "seed_v3_01.csv", pinned=True)
+    assert st == 200
+    ds_id = ds["dataset_id"]
+
+    for ep in (
+        "/api/query",
+        "/api/column-stats",
+        "/api/export",
+        f"/api/datasets/{ds_id}/facets",
+        f"/api/datasets/{ds_id}/profiles",
+        f"/api/datasets/{ds_id}/autocomplete",
+    ):
+        for bad_body in ([], "bad", 12345, True):
+            st_b, err_b = js_engine.call_json("POST", ep, body=bad_body)  # type: ignore[arg-type]
+            assert st_b == 400 and "detail" in err_b, (ep, bad_body, st_b, err_b)
+
+    res_null = js_engine.page.evaluate(
+        """async () => {
+            const w = new Worker(new URL('./js/data_engine_worker.js', window.location.href), {type:'module'});
+            return await new Promise((resolve) => {
+                w.onmessage = (e) => {
+                    if (e.data.type === 'ready') {
+                        w.postMessage({type:'request', id:1, method:'POST', path:'/api/query', bodyText:'null'});
+                    } else {
+                        w.terminate();
+                        resolve(e.data);
+                    }
+                };
+                w.postMessage({type:'config'});
+            });
+        }"""
+    )
+    assert res_null.get("type") == "response", f"Worker crashed on JSON null body: {res_null}"
+    assert res_null["response"]["status"] == 400
+
+
+def test_bug_v3_02_cr_only_line_endings_fast_path(js_engine: _EngineHarness) -> None:
+    """BUG-V3-02: Classic Mac CR-only (\\r) unquoted CSV must parse all rows, not collapse to 1 row."""
+    raw = b"a,b\r1,x\r2,y\r3,z\r"
+    py_res = ingest_bytes(raw, "cr.csv")
+    st, js_res = js_engine.upload(raw, "cr.csv")
+    assert st == 200
+    _approx_equal(_py_meta(py_res), _js_meta_subset(js_res), path="cr.meta")
+    py_q = paginate_dataframe(py_res.df, len(py_res.df), 1, 50, py_res.column_types).model_dump()
+    _, js_q = js_engine.call_json("POST", "/api/query", {"dataset_id": js_res["dataset_id"], "page": 1, "page_size": 50})
+    _approx_equal(py_q, _strip_row_indices(js_q), path="cr.rows")
+
+
+def test_bug_v3_03_quoted_trailing_text_and_single_col_quoted_empty(js_engine: _EngineHarness) -> None:
+    """BUG-V3-03: Quoted field + trailing text must not split row; 1-col quoted '' row must not be dropped."""
+    raw_trail = b'a,b\n"hello" world,2\n"ok",3\n'
+    py_t = ingest_bytes(raw_trail, "qtrail.csv")
+    st_t, js_t = js_engine.upload(raw_trail, "qtrail.csv")
+    assert st_t == 200
+    _approx_equal(_py_meta(py_t), _js_meta_subset(js_t), path="qtrail.meta")
+    py_qt = paginate_dataframe(py_t.df, len(py_t.df), 1, 50, py_t.column_types).model_dump()
+    _, js_qt = js_engine.call_json("POST", "/api/query", {"dataset_id": js_t["dataset_id"], "page": 1, "page_size": 50})
+    _approx_equal(py_qt, _strip_row_indices(js_qt), path="qtrail.rows")
+
+    raw_1c = b'x\n"a"\n""\n\n"b"\n'
+    py_1c = ingest_bytes(raw_1c, "onecol.csv")
+    st_1c, js_1c = js_engine.upload(raw_1c, "onecol.csv")
+    assert st_1c == 200
+    _approx_equal(_py_meta(py_1c), _js_meta_subset(js_1c), path="onecol.meta")
+    py_q1 = paginate_dataframe(py_1c.df, len(py_1c.df), 1, 50, py_1c.column_types).model_dump()
+    _, js_q1 = js_engine.call_json("POST", "/api/query", {"dataset_id": js_1c["dataset_id"], "page": 1, "page_size": 50})
+    _approx_equal(py_q1, _strip_row_indices(js_q1), path="onecol.rows")
+
+
+def test_bug_v3_04_duplicate_header_disambiguation_reserved_suffixes(js_engine: _EngineHarness) -> None:
+    """BUG-V3-04: Duplicate headers 'a,a,a.1' and 'a,a,a.1,a,a.2' must match Pandas exactly."""
+    for fname, raw in [
+        ("dup_a_a_a1.csv", b"a,a,a.1\n1,2,3\n"),
+        ("dup_multi.csv", b"a,a,a.1,a,a.2\n1,2,3,4,5\n"),
+        ("dup_unnamed.csv", b",Unnamed: 0,\n1,2,3\n"),
+    ]:
+        py_res = ingest_bytes(raw, fname)
+        st, js_res = js_engine.upload(raw, fname)
+        assert st == 200
+        _approx_equal(_py_meta(py_res), _js_meta_subset(js_res), path=fname)
+
+
+def test_bug_v3_05_extreme_median_astral_sort_regex_flags_and_neg_zero_export(
+    js_engine: _EngineHarness,
+) -> None:
+    """BUG-V3-05: Extreme [-1e308, 1e308] median, astral emoji sort, (?m)/(?s) flags, and -0.0 CSV export."""
+    ext_csv = b"k,ext_sym\n1,1e308\n2,-1e308\n"
+    py_ext = ingest_bytes(ext_csv, "ext.csv")
+    _, js_ext = js_engine.upload(ext_csv, "ext.csv", pinned=True)
+    py_cs = compute_column_stats(py_ext.df, py_ext.column_types, "ext_sym").model_dump()
+    _, js_cs = js_engine.call_json(
+        "POST", "/api/column-stats", {"dataset_id": js_ext["dataset_id"], "column": "ext_sym"}
+    )
+    assert js_cs["median"] == py_cs["median"] == 0
+
+    uni_csv = "s\n\uff01fullwidth\n\U0001f9ecemoji\n\U0001f9edcompass\nZ\na\n".encode("utf-8")
+    py_uni = ingest_bytes(uni_csv, "uni.csv")
+    for direction in ("asc", "desc"):
+        py_sorted = apply_filter_state(py_uni.df, py_uni.column_types, FilterState(sort_by="s", sort_dir=direction))
+        _, js_uni = js_engine.upload(uni_csv, f"uni_{direction}.csv", pinned=True)
+        _, js_q = js_engine.call_json(
+            "POST",
+            "/api/query",
+            {"dataset_id": js_uni["dataset_id"], "filter_state": {"sort_by": "s", "sort_dir": direction}},
+        )
+        assert [r[0] for r in js_q["rows"]] == py_sorted["s"].tolist()
+
+    rx_csv = b"s\nAlpha\nbeta\nline1\n"
+    _, js_rx = js_engine.upload(rx_csv, "rx.csv", pinned=True)
+    for pat in ("(?m)^alpha", "(?s)a.*a", "(?ims)^a.*a$"):
+        st_r, q_r = js_engine.call_json(
+            "POST",
+            "/api/query",
+            {"dataset_id": js_rx["dataset_id"], "filter_state": {"filters": [{"column": "s", "operator": "regex", "value": pat}]}},
+        )
+        assert st_r == 200 and q_r["filtered_rows"] == 1, (pat, st_r, q_r)
+
+    # -0.0 CSV export parity with Pandas
+    negz_raw = b"x\n-0.0\n0.5\n"
+    py_store = DatasetStore()
+    py_up = json.loads(
+        browser_api.dispatch(
+            "POST", "/api/upload", file_bytes=negz_raw, form_fields={"filename": "negz.csv"}, active_store=py_store
+        )["body"]
+    )
+    _, js_up = js_engine.upload(negz_raw, "negz.csv")
+    py_exp = browser_api.dispatch(
+        "POST", "/api/export", body_text=json.dumps({"dataset_id": py_up["dataset_id"], "format": "csv"}), active_store=py_store
+    )
+    js_exp = js_engine.call_raw("POST", "/api/export", body={"dataset_id": js_up["dataset_id"], "format": "csv"})
+    assert base64.b64decode(js_exp["body"]) == base64.b64decode(py_exp["body"])
+
+
+# ---------------------------------------------------------------------------
+# 8. Static Security & Hygiene Audit
 # ---------------------------------------------------------------------------
 
 
