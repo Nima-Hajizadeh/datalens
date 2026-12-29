@@ -54,6 +54,7 @@ const SPARKLINE_CAT_PALETTE = [
 
 // Virtual scroll state (vertical + 2D horizontal column windowing for wide tables)
 const virtualChunks = new Map(); // chunkIndex -> rows[][]
+const virtualRowIndicesChunks = new Map(); // chunkIndex -> number[]
 const pendingChunks = new Set();
 let virtualFilterSignature = "";
 let virtualRafId = null;
@@ -1036,6 +1037,7 @@ function setTableLoading(isLoading) {
 
 export function resetVirtualCache() {
   virtualChunks.clear();
+  virtualRowIndicesChunks.clear();
   pendingChunks.clear();
   virtualFilterSignature = "";
   lastRenderWindowKey = "";
@@ -1317,6 +1319,7 @@ function buildHeaderCellElement(entry, isMultiSort, isHVirtual) {
   th.appendChild(inner);
   th.appendChild(sparkSlot);
   attachResizeHandle(th, colName, colIndex);
+  emit("table-header-built", { th, colName });
   return th;
 }
 
@@ -1409,8 +1412,12 @@ function buildCellElement(entry, cIdx, val, globalRowIdx, selectionBounds) {
   return td;
 }
 
-function buildDataRowElement(rowData, globalRowIdx, slice, selectionBounds) {
-  const tr = el("tr", { dataset: { rowIdx: String(globalRowIdx) } });
+function buildDataRowElement(rowData, globalRowIdx, slice, selectionBounds, canonicalRowIdx = null) {
+  const ds = { rowIdx: String(globalRowIdx) };
+  if (typeof canonicalRowIdx === "number" && Number.isInteger(canonicalRowIdx) && canonicalRowIdx >= 0) {
+    ds.rowIndex = String(canonicalRowIdx);
+  }
+  const tr = el("tr", { dataset: ds });
 
   if (!slice.isHVirtual) {
     for (let cIdx = 0; cIdx < slice.windowEntries.length; cIdx += 1) {
@@ -1510,7 +1517,9 @@ function renderVirtualBody(slice) {
     const chunk = virtualChunks.get(chunkIdx);
     const rowData = chunk ? chunk[r % VIRTUAL_CHUNK_SIZE] : null;
     if (rowData) {
-      fragment.appendChild(buildDataRowElement(rowData, r, slice, selectionBounds));
+      const idxChunk = virtualRowIndicesChunks.get(chunkIdx);
+      const canonicalIdx = idxChunk ? idxChunk[r % VIRTUAL_CHUNK_SIZE] : null;
+      fragment.appendChild(buildDataRowElement(rowData, r, slice, selectionBounds, canonicalIdx));
     } else {
       missingChunkIndices.add(chunkIdx);
       const placeholderRow = el("tr", {
@@ -1542,6 +1551,7 @@ function renderVirtualBody(slice) {
   tableBody.replaceChildren(fragment);
   applyPinnedOffsets();
   updatePaginationControls();
+  emit("table-rendered", null);
 
   for (const chunkIdx of missingChunkIndices) {
     if (!pendingChunks.has(chunkIdx)) {
@@ -1633,8 +1643,12 @@ export function renderTable(force = true) {
     );
   }
   for (let i = firstRow; i < endRow; i += 1) {
+    const canonicalIdx =
+      Array.isArray(state.lastRowIndices) && i < state.lastRowIndices.length
+        ? state.lastRowIndices[i]
+        : null;
     fragment.appendChild(
-      buildDataRowElement(state.lastRows[i], i, slice, selectionBounds)
+      buildDataRowElement(state.lastRows[i], i, slice, selectionBounds, canonicalIdx)
     );
   }
   if (slice.isHVirtual && endRow < state.lastRows.length) {
@@ -1653,6 +1667,7 @@ export function renderTable(force = true) {
   }
   tableBody.appendChild(fragment);
   applyPinnedOffsets();
+  emit("table-rendered", null);
 }
 
 async function fetchVirtualChunk(chunkIndex) {
@@ -1692,6 +1707,7 @@ async function fetchVirtualChunk(chunkIndex) {
 
     if (virtualFilterSignature !== sig) {
       virtualChunks.clear();
+      virtualRowIndicesChunks.clear();
       virtualFilterSignature = sig;
     }
 
@@ -1699,9 +1715,12 @@ async function fetchVirtualChunk(chunkIndex) {
     state.filteredRows = data.filtered_rows;
     state.totalRows = data.total_rows;
     const rows = Array.isArray(data.rows) ? data.rows : [];
+    const rowIndices = Array.isArray(data.row_indices) ? data.row_indices : [];
     virtualChunks.set(chunkIndex, rows);
+    virtualRowIndicesChunks.set(chunkIndex, rowIndices);
     if (chunkIndex === 0) {
       state.lastRows = rows;
+      state.lastRowIndices = rowIndices;
     }
 
     updateRowBadge();
@@ -1771,6 +1790,7 @@ export async function fetchTablePage() {
     state.pageSize = data.page_size;
     state.totalPages = data.total_pages;
     state.lastRows = Array.isArray(data.rows) ? data.rows : [];
+    state.lastRowIndices = Array.isArray(data.row_indices) ? data.row_indices : [];
 
     if (data.total_pages > 0 && state.page > data.total_pages) {
       state.page = data.total_pages;

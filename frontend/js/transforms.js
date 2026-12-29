@@ -499,6 +499,7 @@ function buildBiotechPresetsForm() {
       el("option", { value: "log2p1", text: "log2(x + 1) Transform" }),
       el("option", { value: "neg_log10", text: "-log10(p) Transform" }),
       el("option", { value: "zscore", text: "Z-Score Standardization" }),
+      el("option", { value: "arcsinh", text: "Arcsinh (Cytometry, cofactor)" }),
     ]
   );
   const colSel = el(
@@ -531,10 +532,23 @@ function buildBiotechPresetsForm() {
     el("span", { text: "Within Group (optional)" }),
     grpSel,
   ]);
+  const cofactorInput = el("input", {
+    type: "number",
+    id: "transform-preset-cofactor",
+    className: "text-input",
+    value: "5",
+    min: "0.001",
+    step: "0.5",
+  });
+  const cofactorField = el("label", { className: "form-field", hidden: true }, [
+    el("span", { text: "Arcsinh Cofactor (CyTOF: 5, Flow: 150)" }),
+    cofactorInput,
+  ]);
 
   const syncVisibility = () => {
     floorField.hidden = presetSel.value !== "neg_log10";
     grpField.hidden = presetSel.value !== "zscore";
+    cofactorField.hidden = presetSel.value !== "arcsinh";
   };
   presetSel.addEventListener("change", syncVisibility);
   syncVisibility();
@@ -556,6 +570,10 @@ function buildBiotechPresetsForm() {
       if (preset === "zscore" && grpSel.value) {
         params.group_by = grpSel.value;
       }
+      if (preset === "arcsinh") {
+        const cf = Number(cofactorInput.value);
+        params.cofactor = Number.isFinite(cf) && cf > 0 ? cf : 5.0;
+      }
       applyTransformStep("biotech_preset", params, `Preset ${preset} (${colSel.value})`);
     },
   });
@@ -566,6 +584,7 @@ function buildBiotechPresetsForm() {
     el("label", { className: "form-field" }, [el("span", { text: "Output Column" }), newColInput]),
     floorField,
     grpField,
+    cofactorField,
     applyBtn,
   ]);
 }
@@ -991,6 +1010,28 @@ export function renderTransformPanel() {
   } else {
     container.appendChild(buildClusterForm());
   }
+
+  // v3 Reshape & Token Extraction quick launchers (V3-34, V3-37)
+  container.appendChild(
+    el("div", { className: "recipe-actions-row wf-transform-quick-row" }, [
+      el("button", {
+        type: "button",
+        id: "btn-open-unpivot",
+        className: "btn btn-secondary btn-xs",
+        text: "Unpivot / Plate Grid\u2026",
+        title: "Melt wide table or 96/384-well plate grid to tidy long format",
+        onClick: () => emit("open-unpivot-modal", { mode: "unpivot" }),
+      }),
+      el("button", {
+        type: "button",
+        id: "btn-open-extract-tokens",
+        className: "btn btn-secondary btn-xs",
+        text: "Extract Tokens\u2026",
+        title: "Split sample names / filenames into metadata columns",
+        onClick: () => emit("open-extract-tokens-modal", null),
+      }),
+    ])
+  );
 }
 
 /** Render the ordered Step History timeline inside #step-history-list (B07). */
@@ -1040,6 +1081,13 @@ export function renderStepHistory() {
           el("span", { className: "step-delta", text: metaText }),
         ]),
         el("div", { className: "step-item-actions" }, [
+          el("button", {
+            type: "button",
+            className: "link-btn",
+            title: "Inspect before/after step diff & retention audit",
+            text: "Diff",
+            onClick: () => emit("open-step-diff-modal", { stepIndex: step.index }),
+          }),
           !isCurrent
             ? el("button", {
                 type: "button",

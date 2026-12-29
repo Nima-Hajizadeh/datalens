@@ -915,3 +915,23 @@
   line-height: 1.5;
   color: var(--text);
 }
+
+.viz-studio-wf-actions {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 8px;
+  margin-top: 4px;
+  border-top: 1px solid var(--border);
+}
+
+.wf-transform-quick-row {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.preview-skip-host {
+  margin: 8px 0;
+}

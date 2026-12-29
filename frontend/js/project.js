@@ -6,8 +6,11 @@
  */
 
 import { fetchBlob, fetchJson } from "./api.js";
+import { getBatchStudioState } from "./batch_pipeline.js";
 import { buildPlotRequestSpec, getChartConfig, vizState } from "./charts.js";
 import { getComposerConfig } from "./composer.js";
+import { applyDashboardConfig, getDashboardConfig } from "./dashboard.js";
+import { applySplitViewConfig, getSplitViewConfig } from "./split_view.js";
 import {
   byId,
   clearError,
@@ -372,6 +375,7 @@ export async function saveProjectBundle() {
   const stem = extractFilenameStem(state.filename || "workspace");
   const fallbackName = `${stem}.datalens.json`;
 
+  const batchState = getBatchStudioState();
   const uiState = {
     theme: state.theme,
     active_tab: state.activeTab,
@@ -381,6 +385,9 @@ export async function saveProjectBundle() {
     stats_spec: state.lastStatsSpec || null,
     virtual_mode: Boolean(state.virtualMode),
     show_sparklines: Boolean(state.showSparklines),
+    dashboard: getDashboardConfig(),
+    split_view: getSplitViewConfig(),
+    batch_recipes: batchState && batchState.recipe ? [batchState.recipe] : [],
   };
 
   try {
@@ -469,8 +476,14 @@ export async function loadProjectBundleFile(file) {
     if (ui.stats_spec) {
       emit("stats-restore", ui.stats_spec);
     }
+    if (ui.dashboard) {
+      applyDashboardConfig(ui.dashboard);
+    }
     if (ui.active_tab) {
       emit("request-tab", ui.active_tab);
+    }
+    if (ui.split_view && ui.split_view.mode && ui.split_view.mode !== "single") {
+      applySplitViewConfig(ui.split_view);
     }
 
     showToast(

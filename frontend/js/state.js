@@ -102,6 +102,10 @@ export const state = {
   virtualMode: false,
   lastQueryColumns: [],
   lastRows: [],
+  lastRowIndices: [],
+  lassoRowIndices: null,
+  instrumentMeta: {},
+  splitView: { mode: "single", ratio: 0.5, swapped: false },
 
   // Table UX & micro-profiles (B13, B14, B15)
   pinnedColumns: new Set(),
@@ -364,6 +368,10 @@ export function buildValidFilterState() {
     }
   }
 
+  if (Array.isArray(state.lassoRowIndices)) {
+    payload.row_indices = state.lassoRowIndices.slice();
+  }
+
   return payload;
 }
 
@@ -409,6 +417,12 @@ export function applyLoadedDataset(data, file = null) {
   state.totalPages = 0;
   state.lastQueryColumns = state.columns.map((c) => c.name);
   state.lastRows = [];
+  state.lastRowIndices = [];
+  state.lassoRowIndices = null;
+  state.instrumentMeta =
+    data && data.instrument_meta && typeof data.instrument_meta === "object"
+      ? { ...data.instrument_meta }
+      : {};
   state.pinnedColumns = new Set();
   state.columnWidths = new Map();
   state.profiles = new Map();

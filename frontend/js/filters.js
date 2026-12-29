@@ -50,6 +50,7 @@ function cloneFilterSnapshot() {
   return {
     logic: state.logic,
     globalSearch: state.globalSearch || "",
+    lassoRowIndices: Array.isArray(state.lassoRowIndices) ? state.lassoRowIndices.slice() : null,
     filterGroup: cloneGroup(state.filterGroup),
   };
 }
@@ -68,6 +69,10 @@ function restoreFilterSnapshot(snap) {
   state.filterGroup = cloneGroup(snap.filterGroup);
   state.logic = snap.logic === "OR" ? "OR" : "AND";
   state.globalSearch = snap.globalSearch || "";
+  state.lassoRowIndices = Array.isArray(snap.lassoRowIndices) ? snap.lassoRowIndices.slice() : null;
+  if (state.lassoRowIndices === null) {
+    emit("lasso-filter-cleared", null);
+  }
   const searchInput = byId("table-global-search");
   if (searchInput) {
     searchInput.value = state.globalSearch;
@@ -271,6 +276,8 @@ export function resetAllFilters() {
   state.filterGroup = createEmptyFilterGroup("AND");
   syncFlatFiltersFromGroup();
   state.globalSearch = "";
+  state.lassoRowIndices = null;
+  emit("lasso-filter-cleared", null);
   const searchInput = byId("table-global-search");
   if (searchInput) {
     searchInput.value = "";

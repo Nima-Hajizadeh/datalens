@@ -6,6 +6,7 @@
   <title>DataLens — Local Scientific Tabular Studio</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none'%3E%3Crect x='2.5' y='2.5' width='19' height='19' rx='4.5' fill='%230D0D0F' stroke='%233B82F6' stroke-width='1.8'/%3E%3Ccircle cx='11' cy='11' r='4.2' stroke='%23F4F4F5' stroke-width='1.7'/%3E%3Cline x1='14.2' y1='14.2' x2='18.2' y2='18.2' stroke='%233B82F6' stroke-width='2' stroke-linecap='round'/%3E%3Ccircle cx='11' cy='11' r='1.3' fill='%233B82F6'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="./style.css">
+  <link rel="stylesheet" href="./css/workflows.css">
 </head>
 <body>
   <div id="app-shell" class="app-shell">
@@ -280,6 +281,41 @@
             </svg>
             <span id="composer-badge" class="rail-badge tab-count-badge" hidden></span>
           </button>
+
+          <button
+            type="button"
+            id="tab-dashboard"
+            class="rail-btn tab-btn"
+            role="tab"
+            aria-selected="false"
+            aria-controls="panel-dashboard"
+            aria-label="Interactive Dashboard"
+            title="Interactive Dashboard"
+          >
+            <svg width="18" height="18" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <rect x="2" y="2.5" width="5.2" height="5.2" rx="1" stroke="currentColor" stroke-width="1.3"/>
+              <rect x="8.8" y="2.5" width="5.2" height="3.2" rx="1" stroke="currentColor" stroke-width="1.3"/>
+              <rect x="8.8" y="7.5" width="5.2" height="6" rx="1" stroke="currentColor" stroke-width="1.3"/>
+              <rect x="2" y="9.5" width="5.2" height="4" rx="1" stroke="currentColor" stroke-width="1.3"/>
+            </svg>
+          </button>
+
+          <button
+            type="button"
+            id="tab-batch"
+            class="rail-btn tab-btn"
+            role="tab"
+            aria-selected="false"
+            aria-controls="panel-batch"
+            aria-label="Batch Pipelines and Figures"
+            title="Batch Pipelines &amp; Figures"
+          >
+            <svg width="18" height="18" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <rect x="2.5" y="2.5" width="9" height="7" rx="1.2" stroke="currentColor" stroke-width="1.3"/>
+              <path d="M5 11.8H13.5V5.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
+              <path d="M6.8 13.8H14V8" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </button>
         </div>
 
         <div class="rail-divider" aria-hidden="true"></div>
@@ -346,6 +382,20 @@
               <path d="M3.5 12.5L12.5 3.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
             </svg>
             <span id="rail-steps-badge" class="rail-badge" hidden></span>
+          </button>
+
+          <button
+            type="button"
+            id="btn-rail-split"
+            class="rail-btn"
+            aria-pressed="false"
+            aria-label="Toggle Split View (Table and Chart)"
+            title="Split View (Table + Chart)"
+          >
+            <svg width="18" height="18" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <rect x="2" y="2.5" width="12" height="11" rx="1.5" stroke="currentColor" stroke-width="1.4"/>
+              <line x1="8" y1="2.5" x2="8" y2="13.5" stroke="currentColor" stroke-width="1.4"/>
+            </svg>
           </button>
         </div>
 
@@ -817,6 +867,11 @@
                       <span>Unpin All Columns</span>
                       <span class="dropdown-meta">layout</span>
                     </button>
+                    <div class="dropdown-divider" role="separator"></div>
+                    <button type="button" id="btn-table-instrument-meta" class="dropdown-item" role="menuitem">
+                      <span>Instrument Preamble Metadata&hellip;</span>
+                      <span class="dropdown-meta">header</span>
+                    </button>
                   </div>
                 </div>
 
@@ -922,6 +977,7 @@
               </div>
             </div>
 
+            <div id="viz-encoding-shelf" hidden></div>
             <div id="viz-de-bar" class="viz-de-bar" hidden></div>
             <div id="viz-warnings" class="viz-warnings" hidden aria-live="polite"></div>
             <div id="viz-brush-drawer" class="viz-brush-drawer" hidden></div>
@@ -936,6 +992,12 @@
 
           <!-- Panel 5: Multi-Panel Figure Composer (B33) -->
           <div id="panel-composer" class="tab-panel panel-composer" role="tabpanel" aria-labelledby="tab-composer" hidden></div>
+
+          <!-- Panel 6: Interactive Dashboard (V3-26 / M6) -->
+          <div id="panel-dashboard" class="tab-panel panel-dashboard" role="tabpanel" aria-labelledby="tab-dashboard" hidden></div>
+
+          <!-- Panel 7: Batch Pipelines & Batch Figure Export (V3-21, V3-22, V3-36, V3-37) -->
+          <div id="panel-batch" class="tab-panel panel-batch" role="tabpanel" aria-labelledby="tab-batch" hidden></div>
         </section>
       </main>
     </div>

@@ -960,6 +960,62 @@ def _render_plot_snippet(plot_spec: Mapping[str, Any]) -> str:
                         "    fig.add_trace(go.Scatter(x=_vx, y=_vy, mode='markers', name='Features'))",
                     ]
                 )
+            elif chart_type == "scatter" and (
+                (isinstance(params.get("size"), str) and params.get("size"))
+                or (isinstance(params.get("shape"), str) and params.get("shape"))
+            ):
+                size_col = params.get("size") if isinstance(params.get("size"), str) and params.get("size") else None
+                shape_col = params.get("shape") if isinstance(params.get("shape"), str) and params.get("shape") else None
+                lines.extend(
+                    [
+                        f"    _sx = pd.to_numeric(df_filtered[{x_col!r}], errors='coerce')",
+                        f"    _sy = pd.to_numeric(df_filtered[{y_col!r}], errors='coerce')",
+                        "    _svalid = _sx.notna() & _sy.notna()",
+                        "    _sdf = df_filtered.loc[_svalid].copy()",
+                    ]
+                )
+                if size_col is not None:
+                    lines.extend(
+                        [
+                            f"    _sraw = pd.to_numeric(_sdf[{size_col!r}], errors='coerce').to_numpy(dtype=float)",
+                            "    _sfin = np.isfinite(_sraw)",
+                            "    if np.any(_sfin):",
+                            "        _smin, _smax = float(np.min(_sraw[_sfin])), float(np.max(_sraw[_sfin]))",
+                            "        _sspan = _smax - _smin",
+                            "        if np.isfinite(_sspan) and _sspan > 0.0:",
+                            "            _msize = np.where(_sfin, 5.0 + ((_sraw - _smin) / _sspan) * 17.0, 6.0)",
+                            "        else:",
+                            "            _msize = np.full(len(_sraw), 11.0)",
+                            "    else:",
+                            "        _msize = np.full(len(_sraw), 6.0)",
+                        ]
+                    )
+                else:
+                    lines.append("    _msize = None")
+                if shape_col is not None:
+                    lines.extend(
+                        [
+                            "    _MARKER_SYMBOLS = ['circle', 'square', 'diamond', 'triangle-up', 'cross', 'x', 'star', 'hexagon', 'pentagon', 'triangle-down']",
+                            f"    _sgrp = _sdf[{shape_col!r}].fillna('(Missing)').astype(str)",
+                            "    _top_shapes = list(_sgrp.value_counts().index[:10])",
+                            "    _sgrp = _sgrp.where(_sgrp.isin(_top_shapes), 'Other')",
+                            "    _ordered_shapes = _top_shapes + (['Other'] if 'Other' in set(_sgrp) and 'Other' not in _top_shapes else [])",
+                            "    for _i, _sh in enumerate(_ordered_shapes):",
+                            "        _m = (_sgrp == _sh).to_numpy()",
+                            "        _sym = 'circle-open' if _sh == 'Other' else _MARKER_SYMBOLS[_i % len(_MARKER_SYMBOLS)]",
+                            "        _mk = {'symbol': _sym}",
+                            "        if _msize is not None:",
+                            "            _mk['size'] = np.round(_msize[_m], 2).tolist()",
+                            f"        fig.add_trace(go.Scatter(x=_sdf.loc[_m, {x_col!r}], y=_sdf.loc[_m, {y_col!r}], mode='markers', name=_sh, marker=_mk))",
+                        ]
+                    )
+                else:
+                    lines.extend(
+                        [
+                            "    _mk = {'size': np.round(_msize, 2).tolist()} if _msize is not None else {}",
+                            f"    fig.add_trace(go.Scatter(x=_sdf[{x_col!r}], y=_sdf[{y_col!r}], mode='markers', marker=_mk))",
+                        ]
+                    )
             else:
                 lines.append(
                     f"    fig.add_trace(go.Scatter(x=df_filtered[{x_col!r}], y=df_filtered[{y_col!r}], mode={mode!r}))"

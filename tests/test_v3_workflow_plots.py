@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -279,3 +280,55 @@ class TestCanonicalRowIndicesAcrossPlots:
         payload = json.loads(res["body"])
         assert len(payload["traces"]) == 4
         assert sorted(i for tr in payload["traces"] for i in tr["customdata"]) == [0, 1, 2, 3]
+
+    def test_scatter_size_shape_codegen_ast_and_exec_parity(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Generated Python script for scatter with M4 size + shape parses cleanly and reproduces marker sizes/symbols."""
+        import ast
+
+        csv_bytes = (
+            "gene,x,y,size_num,batch\n"
+            "G0,1.0,2.0,10.0,B1\n"
+            "G1,2.0,4.0,20.0,B2\n"
+            "G2,3.0,6.0,30.0,B1\n"
+            "G3,4.0,8.0,40.0,B2\n"
+        ).encode("utf-8")
+        (tmp_path / "m4_cg.csv").write_bytes(csv_bytes)
+
+        up = browser_dispatch("POST", "/api/upload", file_bytes=csv_bytes, form_fields={"filename": "m4_cg.csv"})
+        assert up["status"] == 200
+        ds_id = json.loads(up["body"])["dataset_id"]
+
+        cg = browser_dispatch(
+            "POST",
+            "/api/generate-code",
+            body_text=json.dumps(
+                {
+                    "dataset_id": ds_id,
+                    "filter_state": {"filters": [], "logic": "AND"},
+                    "plot_spec": {
+                        "chart_type": "scatter",
+                        "params": {"x": "x", "y": "y", "size": "size_num", "shape": "batch"},
+                    },
+                }
+            ),
+        )
+        assert cg["status"] == 200
+        code = json.loads(cg["body"])["code"]
+        ast.parse(code)
+        assert "_MARKER_SYMBOLS" in code
+        assert "'size_num'" in code and "'batch'" in code
+        assert "backend." not in code
+
+        monkeypatch.chdir(tmp_path)
+        ns: dict[str, Any] = {}
+        exec(compile(code, "<m4_scatter_size_shape>", "exec"), ns)
+        assert len(ns["df_filtered"]) == 4
+        if ns.get("_HAS_PLOTLY"):
+            assert len(ns["fig"].data) == 2
+            assert ns["fig"].data[0].marker.symbol == "circle"
+            assert ns["fig"].data[1].marker.symbol == "square"
+            all_sizes = sorted(float(v) for tr in ns["fig"].data for v in tr.marker.size)
+            assert all_sizes[0] == pytest.approx(5.0)
+            assert all_sizes[-1] == pytest.approx(22.0)

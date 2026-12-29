@@ -621,21 +621,26 @@ export function bindPlotBrushing(canvasEl, meta = {}) {
   if (!canvasEl) return;
   registeredCanvases.add(canvasEl);
 
-  const prev = boundCanvases.get(canvasEl);
-  if (prev) {
-    prev.meta = Object.assign({}, prev.meta, meta);
-    if (brushState.selectedRowIndices.size > 0) {
-      syncPlotPointHighlights(null);
-    }
-    return;
+  let record = boundCanvases.get(canvasEl);
+  if (record) {
+    record.meta = Object.assign({}, record.meta, meta);
+  } else {
+    record = { meta: Object.assign({}, meta), boundLayout: null };
+    boundCanvases.set(canvasEl, record);
   }
 
-  const record = { meta: Object.assign({}, meta) };
-  boundCanvases.set(canvasEl, record);
-
-  if (typeof canvasEl.on === "function") {
+  // Plotly.purge() clears internal event listeners while keeping the same DOM node;
+  // re-attach whenever Plotly constructs a new _fullLayout instance.
+  const currentLayout = canvasEl._fullLayout || null;
+  if (typeof canvasEl.on === "function" && record.boundLayout !== currentLayout) {
+    record.boundLayout = currentLayout;
     canvasEl.on("plotly_selected", (eventData) => {
       if (!eventData || !Array.isArray(eventData.points) || eventData.points.length === 0) {
+        return;
+      }
+      const parsed = extractSelectionFromPlotlyEvent(eventData);
+      if (parsed.rowIndices.length === 0 && typeof record.meta.onFallbackSelection === "function") {
+        record.meta.onFallbackSelection(eventData);
         return;
       }
       setPlotSelection(eventData, record.meta, canvasEl);
@@ -643,6 +648,10 @@ export function bindPlotBrushing(canvasEl, meta = {}) {
     canvasEl.on("plotly_deselect", () => {
       clearBrushSelection(false);
     });
+  }
+
+  if (brushState.selectedRowIndices.size > 0) {
+    syncPlotPointHighlights(null);
   }
 }
 
@@ -678,6 +687,11 @@ export function initBrushing() {
     brushState.activeRowIndicesFilter = null;
     state.lassoRowIndices = null;
     clearBrushSelection(false);
+  });
+  on("lasso-filter-cleared", () => {
+    brushState.activeRowIndicesFilter = null;
+    state.lassoRowIndices = null;
+    renderBrushDrawer();
   });
   on("table-rendered", () => {
     syncTableRowHighlights();

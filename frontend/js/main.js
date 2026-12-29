@@ -20,8 +20,42 @@ import {
   applyChartConfig,
   initCharts,
   onLayoutResized,
+  onTabActivated as onVizTabActivated,
   vizState,
 } from "./charts.js";
+import {
+  initBatchStudio,
+  openBatchFigureExport,
+  openBatchStudio,
+  renderBatchStudio,
+} from "./batch_pipeline.js";
+import { initBrushing } from "./brushing.js";
+import {
+  initAxisDnd,
+  isAxisShelfOpen,
+  makeHeaderDraggable,
+  renderAxisEncodingShelf,
+  setAxisShelfOpen,
+} from "./axis_dnd.js";
+import {
+  autoBuildStarterDashboard,
+  initDashboard,
+  onDashboardTabActivated,
+  pinChartToDashboard,
+} from "./dashboard.js";
+import {
+  exitSplitView,
+  initSplitView,
+  isPanelVisibleInSplit,
+  isSplitViewActive,
+  setSplitViewMode,
+} from "./split_view.js";
+import {
+  openExtractTokensModal,
+  openInstrumentMetadataModal,
+  openStepDiffModal,
+  openUnpivotModal,
+} from "./workflow_panels.js";
 import { initComposer } from "./composer.js";
 import {
   byId,
@@ -62,7 +96,7 @@ import {
   on,
   state,
 } from "./state.js";
-import { bindStatsEvents, runSelectedStatsTest, selectStatsTest } from "./stats.js";
+import { bindStatsEvents, renderStatsBuilder, runSelectedStatsTest, selectStatsTest } from "./stats.js";
 import {
   bindTableEvents,
   closeColumnContextMenu,
@@ -88,10 +122,11 @@ import {
   bindUploadEvents,
   loadSampleDataset,
   setWorkspaceControlsEnabled,
+  switchDataset,
 } from "./upload.js";
 import { bindUxEvents, initSavedTheme, startInteractiveTour } from "./ux.js";
 
-const WORKSPACE_TABS = ["table", "visualize", "stats", "quality", "composer"];
+const WORKSPACE_TABS = ["table", "visualize", "stats", "quality", "composer", "dashboard", "batch"];
 const SPARKLINE_AUTO_MAX_COLS = 50;
 
 const PANEL_TITLES = {
@@ -213,6 +248,7 @@ function toggleSidebar() {
 export function switchTab(tabName) {
   const target = WORKSPACE_TABS.includes(tabName) ? tabName : "table";
   state.activeTab = target;
+  emit("tab-switched", { tab: target, explicit: true });
 
   // Ensure active workspace is shown if returning from Start Screen with loaded dataset
   if (state.datasetId) {
@@ -239,6 +275,11 @@ export function switchTab(tabName) {
   if (target === "table" && stalePanels.table && state.datasetId) {
     stalePanels.table = false;
     fetchTablePage();
+  }
+  if (target === "dashboard") {
+    onDashboardTabActivated();
+  } else if (target === "batch") {
+    renderBatchStudio();
   }
 
   emit("tab-activated", target);
@@ -338,7 +379,7 @@ export function refreshAllViews(reason = "filter") {
   const sidebarOpen = isSidebarOpen();
   const isLoad = reason === "load";
 
-  if (isLoad || state.activeTab !== "visualize") {
+  if (isLoad || state.activeTab !== "visualize" || isPanelVisibleInSplit("panel-table")) {
     stalePanels.table = false;
     fetchTablePage();
   } else {
@@ -494,6 +535,27 @@ function bindShellEvents() {
   for (const panelName of ["filters", "inspector", "transforms"]) {
     byId(`rail-panel-${panelName}`)?.addEventListener("click", () => openSidePanel(panelName));
   }
+
+  // Split View Icon Rail Toggle (V3-25 / M5)
+  const syncSplitRailButton = (active) => {
+    const splitBtn = byId("btn-rail-split");
+    if (splitBtn) {
+      splitBtn.setAttribute("aria-pressed", String(Boolean(active)));
+      splitBtn.classList.toggle("is-panel-active", Boolean(active));
+    }
+  };
+  byId("btn-rail-split")?.addEventListener("click", () => {
+    if (isSplitViewActive()) {
+      exitSplitView();
+    } else {
+      setSplitViewMode("table-chart");
+    }
+  });
+  byId("btn-table-instrument-meta")?.addEventListener("click", () => {
+    const menu = byId("table-more-menu");
+    if (menu) menu.hidden = true;
+    openInstrumentMetadataModal();
+  });
 
   byId("facets-drawer")?.addEventListener("toggle", () => {
     if (isFacetsDrawerOpen() && isSidebarOpen() && stalePanels.facets && state.datasetId) {
@@ -686,6 +748,88 @@ function bindShellEvents() {
       `Preset ${payload.preset} (${payload.column})`
     );
   });
+
+  // Phase 2B & 2C Workflow Event Bridges (acyclic module wiring)
+  on("table-header-built", (payload) => {
+    if (payload && payload.th && payload.colName) {
+      makeHeaderDraggable(payload.th, payload.colName);
+    }
+  });
+  on("chart-config-changed", () => {
+    if (isAxisShelfOpen()) {
+      renderAxisEncodingShelf();
+    }
+  });
+  on("toggle-axis-shelf", () => {
+    setAxisShelfOpen(!isAxisShelfOpen());
+  });
+  on("pin-chart-to-dashboard", () => {
+    pinChartToDashboard();
+  });
+  on("auto-build-dashboard", () => {
+    switchTab("dashboard");
+    autoBuildStarterDashboard();
+  });
+  on("open-batch-pipeline", () => {
+    switchTab("batch");
+    openBatchStudio("pipeline");
+  });
+  on("open-batch-figure-export", () => {
+    switchTab("batch");
+    openBatchFigureExport();
+  });
+  on("open-unpivot-modal", (payload) => {
+    openUnpivotModal((payload && payload.mode) || "unpivot");
+  });
+  on("open-extract-tokens-modal", (payload) => {
+    openExtractTokensModal((payload && payload.column) || "");
+  });
+  on("open-step-diff-modal", (payload) => {
+    if (payload && typeof payload.stepIndex === "number") {
+      openStepDiffModal(payload.stepIndex);
+    }
+  });
+  on("open-instrument-meta", () => {
+    openInstrumentMetadataModal();
+  });
+  on("request-split-view", (payload) => {
+    const mode = payload && payload.mode ? payload.mode : "single";
+    if (mode === "single") {
+      exitSplitView();
+    } else {
+      setSplitViewMode(mode);
+    }
+  });
+  on("split-view-changed", (payload) => {
+    const active = Boolean(payload && payload.mode && payload.mode !== "single");
+    syncSplitRailButton(active);
+    const panes = payload && Array.isArray(payload.panes) ? payload.panes : [];
+    if (panes.includes("panel-table") && stalePanels.table && state.datasetId) {
+      stalePanels.table = false;
+      fetchTablePage();
+    }
+    if (panes.includes("panel-visualize")) {
+      onVizTabActivated();
+    }
+    if (panes.includes("panel-stats")) {
+      renderStatsBuilder();
+    }
+  });
+  on("split-view-exited", (payload) => {
+    syncSplitRailButton(false);
+    const restore = (payload && payload.restoreTab) || state.activeTab || "table";
+    for (const name of WORKSPACE_TABS) {
+      const panel = byId(`panel-${name}`);
+      if (panel) {
+        panel.hidden = name !== restore;
+      }
+    }
+  });
+  on("request-switch-dataset", (payload) => {
+    if (payload && payload.datasetId) {
+      switchDataset(payload.datasetId);
+    }
+  });
 }
 
 // === Global v1/v2/v3 Compatibility Hooks ===
@@ -735,6 +879,11 @@ function bootstrap() {
   bindStatsEvents();
   initCharts();
   initComposer();
+  initBrushing();
+  initAxisDnd();
+  initSplitView();
+  initDashboard();
+  initBatchStudio();
   bindProjectEvents();
   bindUxEvents();
 

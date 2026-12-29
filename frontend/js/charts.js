@@ -10,6 +10,7 @@
 
 import { state, buildValidFilterState, on, emit } from "./state.js";
 import { fetchJson, fetchBlob, abortRequest } from "./api.js";
+import { bindPlotBrushing } from "./brushing.js";
 import { isReplayingHistory, pushHistoryEntry } from "./history.js";
 import {
   showError,
@@ -82,7 +83,7 @@ const FACETABLE_CHARTS = new Set([
   "qq",
 ]);
 const ERROR_BAR_CHARTS = new Set(["bar", "line", "strip", "box"]);
-const BRUSHABLE_CHARTS = new Set(["scatter", "volcano", "ma", "pca"]);
+const BRUSHABLE_CHARTS = new Set(["scatter", "volcano", "ma", "pca", "strip"]);
 
 const SCALE_OPTIONS = [
   { value: "linear", label: "Linear" },
@@ -155,6 +156,8 @@ export const vizState = {
     y: "",
     y_scale: "linear",
     color: "",
+    size: "",
+    shape: "",
     hover_label: "",
     regression: false,
   },
@@ -860,6 +863,8 @@ export function initVizDefaultsForDataset() {
       y: "p_value",
       y_scale: "neg_log10",
       color: allCols.includes("category") ? "category" : "",
+      size: "",
+      shape: "",
       hover_label: allCols.includes("id") ? "id" : "",
       regression: false,
     };
@@ -870,6 +875,8 @@ export function initVizDefaultsForDataset() {
       y: numericCols.length >= 2 ? numericCols[1] : numericCols[0],
       y_scale: "linear",
       color: "",
+      size: "",
+      shape: "",
       hover_label: "",
       regression: false,
     };
@@ -880,6 +887,8 @@ export function initVizDefaultsForDataset() {
       y: "",
       y_scale: "linear",
       color: "",
+      size: "",
+      shape: "",
       hover_label: "",
       regression: false,
     };
@@ -1003,13 +1012,20 @@ export function initVizDefaultsForDataset() {
 // Reusable Safe Control Builders (Strictly textContent & createElement)
 // ---------------------------------------------------------------------------
 
+function isVisualizeVisible() {
+  return (
+    state.activeTab === "visualize" ||
+    Boolean(dom.panelVisualize && !dom.panelVisualize.hidden)
+  );
+}
+
 function triggerVizUpdateNow() {
   clearVizParamTimer();
   emit("chart-config-changed", getChartConfig());
   if (!state.datasetId) {
     return;
   }
-  if (state.activeTab === "visualize") {
+  if (isVisualizeVisible()) {
     requestPlot();
   } else {
     vizState.dirty = true;
@@ -2375,8 +2391,36 @@ function renderAdvancedStudioPanel() {
     })),
   ];
 
-  // 1. OLS Regression toggle (scatter) & Volcano/MA secondary label controls (kept in Studio popover for >=80% canvas)
+  // 1. OLS Regression + M4 Size/Shape (scatter) & Volcano/MA secondary label controls (kept in Studio popover for >=80% canvas)
   if (ct === "scatter") {
+    const numCols = getNumericColumnNames();
+    const optNumOpts = [{ value: "", label: "None" }, ...numCols.map((c) => ({ value: c, label: c }))];
+    body.appendChild(
+      createSelectField({
+        id: "viz-scatter-size",
+        label: "Point Size (Numeric)",
+        options: optNumOpts,
+        value: vizState.scatter.size || "",
+        disabled: !state.datasetId || numCols.length === 0,
+        onChange: (val) => {
+          vizState.scatter.size = val;
+          triggerVizUpdateNow();
+        },
+      })
+    );
+    body.appendChild(
+      createSelectField({
+        id: "viz-scatter-shape",
+        label: "Point Shape (Group)",
+        options: facetOpts,
+        value: vizState.scatter.shape || "",
+        disabled: !state.datasetId || catOrTextCols.length === 0,
+        onChange: (val) => {
+          vizState.scatter.shape = val;
+          triggerVizUpdateNow();
+        },
+      })
+    );
     body.appendChild(
       createCheckboxField({
         id: "viz-adv-regression",
@@ -2621,6 +2665,53 @@ function renderAdvancedStudioPanel() {
       },
     })
   );
+
+  // 7. v3 Workflow Quick Actions (kept inside Studio popover so #viz-controls stays 1 row & >= 80% canvas)
+  const wfRow = document.createElement("div");
+  wfRow.className = "viz-studio-wf-actions";
+
+  const makeWfBtn = (id, text, title, onClick) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.id = id;
+    b.className = "btn btn-secondary btn-xs";
+    b.textContent = text;
+    b.title = title;
+    b.disabled = !state.datasetId;
+    b.addEventListener("click", () => {
+      if (dom.vizAdvancedPanel) {
+        dom.vizAdvancedPanel.open = false;
+      }
+      onClick();
+    });
+    return b;
+  };
+
+  wfRow.appendChild(
+    makeWfBtn(
+      "btn-toggle-axis-shelf",
+      "Drag Axes Shelf",
+      "Toggle draggable Column Shelf & Encoding Wells (M4)",
+      () => emit("toggle-axis-shelf", null)
+    )
+  );
+  wfRow.appendChild(
+    makeWfBtn(
+      "btn-pin-dashboard",
+      "Pin to Dashboard",
+      "Pin current chart as a live synced Dashboard widget (M6)",
+      () => emit("pin-chart-to-dashboard", null)
+    )
+  );
+  wfRow.appendChild(
+    makeWfBtn(
+      "btn-batch-export-figures",
+      "Batch Export Figures\u2026",
+      "Generate a ZIP of publication figures across groups, columns, or files (M2)",
+      () => emit("open-batch-figure-export", null)
+    )
+  );
+  body.appendChild(wfRow);
 }
 
 // ---------------------------------------------------------------------------
@@ -2675,6 +2766,12 @@ export function buildPlotRequestSpec() {
       hover_label: vizState.scatter.hover_label || null,
       pub_mode: pubMode,
     };
+    if (vizState.scatter.size) {
+      base.size = vizState.scatter.size;
+    }
+    if (vizState.scatter.shape) {
+      base.shape = vizState.scatter.shape;
+    }
     if (vizState.scatter.regression) {
       base.regression = true;
     }
@@ -3328,7 +3425,7 @@ function renderPcaCompanionViews(pcaDetails) {
 
 function clearBrushSelection(restyleCanvas = false) {
   vizState.brushSelection = null;
-  if (dom.vizBrushDrawer) {
+  if (dom.vizBrushDrawer && !Array.isArray(state.lassoRowIndices)) {
     dom.vizBrushDrawer.replaceChildren();
     dom.vizBrushDrawer.hidden = true;
   }
@@ -3659,7 +3756,7 @@ export async function requestPlot() {
     if (!result || result.aborted || !result.data || ticket !== vizRenderSeq) {
       return;
     }
-    if (state.activeTab !== "visualize") {
+    if (!isVisualizeVisible()) {
       vizState.dirty = true;
       return;
     }
@@ -3726,10 +3823,15 @@ export async function requestPlot() {
       return;
     }
 
-    // Attach linked brushing handlers on brushable charts (B32)
+    // Attach bi-directional M3 brushing (with legacy non-customdata fallback for v2 compat)
     if (BRUSHABLE_CHARTS.has(spec.chartType) && typeof dom.vizCanvas.on === "function") {
-      dom.vizCanvas.on("plotly_selected", handlePlotlySelected);
-      dom.vizCanvas.on("plotly_deselect", () => clearBrushSelection(false));
+      bindPlotBrushing(dom.vizCanvas, {
+        chartType: spec.chartType,
+        xCol: spec.params.x || spec.params.a_col || "",
+        yCol: spec.params.y || spec.params.m_col || "",
+        labelCol: spec.params.hover_label || spec.params.label_col || "",
+        onFallbackSelection: handlePlotlySelected,
+      });
     }
 
     // Render PCA companion Scree + Top-10 Loadings charts (B28)
@@ -3745,6 +3847,7 @@ export async function requestPlot() {
     vizState.dirty = false;
     vizState.hasRendered = true;
     syncGlobalDataLensVizState();
+    emit("chart-rendered", { chartType: spec.chartType });
   } catch (err) {
     if (ticket !== vizRenderSeq) {
       return;
@@ -4044,7 +4147,7 @@ export function applyChartConfig(cfg) {
 // ---------------------------------------------------------------------------
 
 export function resizeActivePlot() {
-  if (state.activeTab !== "visualize" || !window.Plotly) {
+  if (!isVisualizeVisible() || !window.Plotly) {
     return;
   }
   if (vizResizeFrame !== null) {
@@ -4052,7 +4155,7 @@ export function resizeActivePlot() {
   }
   vizResizeFrame = window.requestAnimationFrame(() => {
     vizResizeFrame = null;
-    if (state.activeTab !== "visualize" || !window.Plotly) {
+    if (!isVisualizeVisible() || !window.Plotly) {
       return;
     }
     for (const node of [dom.vizCanvas, dom.pcaScreeCanvas, dom.pcaLoadingsCanvas]) {
@@ -4094,7 +4197,7 @@ export function onDatasetLoaded() {
   updateVizExportButtons();
   syncGlobalDataLensVizState();
 
-  if (state.activeTab === "visualize") {
+  if (isVisualizeVisible()) {
     renderVizParamControls();
     requestPlot();
   } else {
@@ -4113,7 +4216,7 @@ export function onFiltersChanged() {
   if (!state.datasetId) {
     return;
   }
-  if (state.activeTab === "visualize") {
+  if (isVisualizeVisible()) {
     requestPlot();
   } else {
     abortRequest("plot");
@@ -4225,7 +4328,7 @@ export function initCharts() {
     const adapted = applyAppSurfaceTheme(vizState.rawPlotPayload);
     vizState.lastPlotPayload = adapted;
     if (
-      state.activeTab === "visualize" &&
+      isVisualizeVisible() &&
       window.Plotly &&
       dom.vizCanvas &&
       dom.vizCanvas.classList.contains("js-plotly-plot")
