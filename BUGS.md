@@ -3,8 +3,9 @@
 Tracked bugs and UX/accessibility/numerical defects discovered during Phase 0 baseline audit and DataLens v2 development (Phase 3.5, Phase 4A, and Phase 4B).
 Every v2 release requires **0 open Critical or High bugs**.
 
-- **Open Critical / High Bugs:** **0**
-- **v2 Bugs Discovered & Fixed:** **18** (`BUG-01`–`BUG-18`)
+- **Open Critical / High Bugs (v3 active):** **3** (`BUG-V3-09`, `BUG-V3-10`, `BUG-V3-11` — assigned to `data-eng` / `perf-arch`)
+- **v3 Bugs Discovered & QA-Verified Fixed:** **8** (`BUG-V3-01`–`BUG-V3-08`)
+- **v2 Bugs Discovered & Fixed:** **18** (`BUG-01`–`BUG-18`) — 0 open v2 bugs
 - **Clean Pass 2 Re-Verification:**
   - **Phase 4A (Backend Adversarial Pass 2):** `393 passed, 0 failures, 0 warnings` (`-W error`), **0 new bugs found**, 0 HTTP 500s across all 35 `/api/*` endpoints, 0 leaked DataFrames or temp files.
   - **Phase 4B (Frontend Playwright E2E + WCAG 2.2 AA Pass 2):** `25/25 passed` (`15/15` v1 + `10/10` v2), **0 new bugs found**, 0 console/page errors, 0 external network requests, 0 contrast/target-size/overflow failures across 4,420 text checks and 1,050 button checks.
@@ -23,9 +24,12 @@ Every v2 release requires **0 open Critical or High bugs**.
 _None._
 
 ### High
-_None._
+- **BUG-V3-09 (v3 Workflow/Batch/Dashboard — Unhandled HTTP 500 `TypeError`/`re.error` on null/malformed JSON params)** *(Open — Assigned to `data-eng`)*: Null or malformed JSON parameters trigger unhandled HTTP 500 across FastAPI and `browser_api` in `backend/dashboard.py:163-166,304-305,691,929-930,977` (`col_span`/`fc_threshold`/`p_threshold`/`limit=None`), `backend/batch.py:273,2250` (`skip_rows=[1]`, `skip_rows=True` bool bypass, `plan.dpi=None`), and `backend/transforms.py:1832,1870` (invalid regex & `arcsinh cofactor=None` on `/api/batch/code`). QA reproducer: `#118` (`test_qa_workflow_repro.py`).
+- **BUG-V3-10 (v3 Dashboard Codegen — Missing smart-skip loader & duplicate `index.isin` filter)** *(Open — Assigned to `data-eng`)*: `/api/dashboard/code` (`backend/dashboard.py:849-859,892-895`) omits smart-skip (`skip_rows`/`header_anchor`) ingestion code, causing generated scripts to fail with `ParserError` on `runpy`, and emits duplicate `df_filtered.index.isin(...)` (already emitted by `backend/codegen.py:267-273`). QA reproducer: `#118` (`test_qa_workflow_repro.py`).
+- **BUG-V3-11 (v3 Dual-Runtime Parity — Browser interactive HTML dashboard export missing Plotly bundle)** *(Open — Assigned to `perf-arch` + `data-eng`)*: `POST /api/export/dashboard-html` with `interactive_plotly=True` returns HTTP 400 in Browser/Pyodide mode because `backend/dashboard.py:67,758` reads `frontend/vendor/plotly-2.35.2.min.js`, which is not mounted in Pyodide FS at startup. Fix: lazily fetch & mount `plotly-2.35.2.min.js` on export in `frontend/js/pyodide_worker.js` (zero startup cost) plus optional `plotly_js_text`/fallback in `backend/dashboard.py`. QA reproducer: `#118`.
 
 ### Medium
+- **BUG-V3-12 (v3 Dashboard KPI — Unguarded overflow `RuntimeWarning` on `±1e308`)** *(Open — Assigned to `data-eng`)*: `evaluate_dashboard_kpis` (`backend/dashboard.py:348-365`) emits unguarded `RuntimeWarning: overflow encountered in square` on extreme `±1e308` floats (fails under `-W error`). QA reproducer: `#118` (`test_qa_workflow_repro.py`).
 - **BUG-002 (v1 Baseline Perf — Unnecessary full DataFrame copy on unfiltered queries)**: In `backend/filters.py:apply_filter_state()`, when `filter_state` has no active filters, `result = df.copy()` copies the full DataFrame even for read-only endpoints (`/api/query`, `/api/column-stats`, `/api/plot`). Tracked for Phase 5 backend profiling & optimization.
 
 ### Low
@@ -81,3 +85,11 @@ _None._
 | **BUG-V3-03** | **Medium** | Quoted fields with trailing unquoted text (`"hello" world,2`) split rows mid-line, and 1-column explicitly quoted empty rows (`""`) were dropped. | `readNextRow()` exited on closing quote without consuming trailing characters to delimiter/EOL and treated quoted empty single-cell rows identically to blank lines. | `72e3ecd` (`393a6f0`) — `frontend/js/data_engine.js` | `tests/test_js_engine_parity.py::test_quoted_trailing_text_and_single_col_empty_quote_parity` |
 | **BUG-V3-04** | **Low** | Duplicate headers colliding with an existing numbered suffix (`a,a,a.1`) renamed greedily to `['a', 'a.1', 'a.1.1']` instead of Pandas' `['a', 'a.2', 'a.1']`. | `disambiguateHeaders()` did not pre-reserve explicit later header names before allocating `.1`/`.2` suffixes. | `72e3ecd` (`393a6f0`) — `frontend/js/data_engine.js` | `tests/test_js_engine_parity.py::test_duplicate_header_pre_reservation_matches_pandas` |
 | **BUG-V3-05** | **Low** | Extreme `[-1e308, 1e308]` median overflowed to `"-Inf"`, astral Unicode (`🧬`) sorted before BMP fullwidth (`！`), Python inline regex flags `(?m)`/`(?s)` returned HTTP `400`, and `-0.0` exported as `0.0`. | `vHi - vLo` overflowed in `linearQuantileSorted`, JS UTF-16 `<` compared code units instead of code points, regex compiler lacked leading `(?[aimsu]+)` flag translation, and CSV formatter normalized `-0.0`. | `72e3ecd` (`393a6f0`) — `frontend/js/data_engine.js` | `tests/test_js_engine_parity.py::test_extreme_median_astral_sort_regex_flags_and_neg_zero_parity` |
+
+### DataLens v3 — Wave 1C Scientific Backend Independent QA Audit (3 Bugs — Fixed & QA-Verified in `4c03db2` / `afd2243`)
+
+| Bug ID | Severity | Symptom | Root Cause | Fix Commit & File | Regression Test Name |
+| :--- | :---: | :--- | :--- | :--- | :--- |
+| **BUG-V3-06** | **Critical** | Crafted newline characters in `/api/bio/*` parameters escaped `#` comments inside generated Python scripts (codegen newline injection). | `generate_bio_python_snippet()` interpolated dynamic string params unquoted into comment lines and lacked `Mapping` / `math.isfinite()` validation. | `4c03db2` (`afd2243`) — `backend/bio/router_specs.py` | `tests/test_v3_bio_api.py::test_bug_v3_06_codegen_comment_newline_injection_blocked` |
+| **BUG-V3-07** | **High** | Passing explicit `None` for optional numeric/list/dict parameters on `/api/bio/*` or bio codegen triggered unhandled HTTP 500 `TypeError`. | Raw `float()`/`int()`/`list()`/`dict()` conversions in `generate_bio_python_snippet()` and optional params in `dispatch_bio_analysis()` crashed on `None`; `power_analysis` codegen did not branch on `solve_for`. | `4c03db2` (`afd2243`) — `backend/bio/router_specs.py` | `tests/test_v3_bio_api.py::test_bug_v3_07_valid_none_optional_params_never_500_in_bio_or_codegen` |
+| **BUG-V3-08** | **Medium** | Degenerate or extreme `±1e308` inputs leaked unguarded `RuntimeWarning`s (failing `-W error`) across survival, regression, and advanced bio-stats modules. | Unwrapped `statsmodels`/`scipy`/`numpy` calls lacked `np.errstate(...)` / `warnings.catch_warnings()`, scale-invariant outlier/marker handling, and zero-variance/`rect_bounds` guards. | `4c03db2` (`afd2243`) — `backend/stats/survival.py`, `backend/stats/regression.py`, `backend/stats/advanced.py` | `tests/test_v3_bio_api.py::test_bug_v3_08_zero_runtime_warnings_on_freireich_km_and_degenerate_bio_inputs` |
