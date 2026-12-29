@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import itertools
 import math
+import warnings
 from collections.abc import Sequence
 from typing import Any, Optional
 
@@ -70,7 +71,11 @@ def _build_design_matrix(
             frames.append(dums)
 
     X_df = pd.concat(frames, axis=1)
-    const_cols = [col for col in X_df.columns if float(np.ptp(X_df[col].to_numpy(dtype=np.float64))) == 0.0]
+    const_cols = [
+        col
+        for col in X_df.columns
+        if float(np.min(X_df[col].to_numpy(dtype=np.float64))) == float(np.max(X_df[col].to_numpy(dtype=np.float64)))
+    ]
     if const_cols:
         raise BioAssayError(f"Predictor column(s) {const_cols!r} are constant (zero variance).")
 
@@ -109,109 +114,147 @@ def run_ols_regression(
 
     X_mat = X_df.to_numpy(dtype=np.float64)
     term_names = [str(c) for c in X_df.columns]
-    rank = int(np.linalg.matrix_rank(X_mat))
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"), warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        rank = int(np.linalg.matrix_rank(X_mat))
     if rank < p:
         raise BioAssayError(
             "Design matrix is rank-deficient (perfect multicollinearity among predictors). "
             "Remove duplicate or linearly dependent columns."
         )
 
-    fit = sm.OLS(y, X_mat).fit()
-    ci = np.asarray(fit.conf_int(alpha=alpha), dtype=np.float64)
-
-    # VIF for each non-intercept predictor (when >= 2 predictors, or intercept + >=1 predictor)
-    vifs: dict[str, Optional[float]] = {}
-    pred_cols_count = p - (1 if include_intercept else 0)
-    for j, tname in enumerate(term_names):
-        if tname == "Intercept":
-            vifs[tname] = None
-        elif pred_cols_count >= 2:
-            try:
-                v_val = float(variance_inflation_factor(X_mat, j))
-                vifs[tname] = safe_float(v_val)
-            except Exception:
-                vifs[tname] = None
-        else:
-            vifs[tname] = 1.0
-
-    coef_rows: list[dict[str, Any]] = []
-    for j, tname in enumerate(term_names):
-        vif_v = vifs[tname]
-        vif_flag = None
-        if vif_v is not None:
-            vif_flag = "high" if vif_v >= 10.0 else ("moderate" if vif_v >= 5.0 else "ok")
-        coef_rows.append(
-            {
-                "term": tname,
-                "coef": safe_float(fit.params[j]),
-                "se": safe_float(fit.bse[j]),
-                "t_stat": safe_float(fit.tvalues[j]),
-                "p_value": safe_float(fit.pvalues[j]),
-                "p_formatted": format_p_value(safe_float(fit.pvalues[j])),
-                "ci_low": safe_float(ci[j, 0]),
-                "ci_high": safe_float(ci[j, 1]),
-                "vif": vif_v,
-                "vif_flag": vif_flag,
-            }
-        )
-
-    # Influence & residual diagnostics
-    infl = OLSInfluence(fit)
-    fitted = np.asarray(fit.fittedvalues, dtype=np.float64)
-    residuals = np.asarray(fit.resid, dtype=np.float64)
-    std_resid = np.asarray(infl.resid_studentized_internal, dtype=np.float64)
-    leverage = np.asarray(infl.hat_matrix_diag, dtype=np.float64)
-    cooks_d = np.asarray(infl.cooks_distance[0], dtype=np.float64)
-    cooks_threshold = 4.0 / n
-    influential_pos = np.flatnonzero(np.isfinite(cooks_d) & (cooks_d > cooks_threshold))
-
-    # Map row indices cleanly to integer positions / original df.index
-    row_indices = [int(idx) if isinstance(idx, (int, np.integer)) else i for i, idx in enumerate(kept_index)]
-    influential_rows = [
-        {
-            "row_index": row_indices[pos],
-            "cooks_distance": safe_float(cooks_d[pos]),
-            "leverage": safe_float(leverage[pos]),
-            "std_residual": safe_float(std_resid[pos]),
-        }
-        for pos in influential_pos[:50]
-    ]
-
-    # Residual assumption diagnostics
     warnings_list: list[str] = []
-    shapiro_stat: Optional[float] = None
-    shapiro_p: Optional[float] = None
-    if 3 <= n <= 5_000 and float(np.ptp(residuals)) > 0.0:
-        sh = scipy_stats.shapiro(residuals)
-        shapiro_stat = safe_float(sh.statistic)
-        shapiro_p = safe_float(sh.pvalue)
-    elif n > 5_000:
-        warnings_list.append("Shapiro-Wilk residual normality skipped for n > 5,000; inspect the Normal Q-Q plot.")
-
-    bp_stat: Optional[float] = None
-    bp_p: Optional[float] = None
-    if include_intercept and float(np.ptp(residuals)) > 0.0:
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"), warnings.catch_warnings():
+        warnings.simplefilter("ignore")
         try:
-            lm_stat, lm_p, _, _ = het_breuschpagan(residuals, X_mat)
-            bp_stat = safe_float(lm_stat)
-            bp_p = safe_float(lm_p)
-        except Exception:
-            pass
+            fit = sm.OLS(y, X_mat).fit()
+        except Exception as exc:
+            raise BioAssayError(f"OLS linear regression failed to fit: {exc}") from exc
 
-    high_vif_terms = [r["term"] for r in coef_rows if r["vif"] is not None and r["vif"] >= 10.0]
-    if high_vif_terms:
-        warnings_list.append(f"High multicollinearity detected (VIF >= 10) for: {', '.join(high_vif_terms)}.")
+        params_arr = np.asarray(fit.params, dtype=np.float64)
+        bse_arr = np.asarray(fit.bse, dtype=np.float64)
+        tvals_arr = np.asarray(fit.tvalues, dtype=np.float64)
+        pvals_arr = np.asarray(fit.pvalues, dtype=np.float64)
+        ci = np.asarray(fit.conf_int(alpha=alpha), dtype=np.float64)
 
-    rmse = math.sqrt(float(np.mean(residuals ** 2)))
-    resid_se = math.sqrt(float(fit.mse_resid)) if math.isfinite(float(fit.mse_resid)) else None
-    dw_val = safe_float(durbin_watson(residuals))
+        # VIF for each non-intercept predictor (when >= 2 predictors, or intercept + >=1 predictor)
+        vifs: dict[str, Optional[float]] = {}
+        pred_cols_count = p - (1 if include_intercept else 0)
+        for j, tname in enumerate(term_names):
+            if tname == "Intercept":
+                vifs[tname] = None
+            elif pred_cols_count >= 2:
+                try:
+                    v_val = float(variance_inflation_factor(X_mat, j))
+                    vifs[tname] = safe_float(v_val)
+                except Exception:
+                    vifs[tname] = None
+            else:
+                vifs[tname] = 1.0
+
+        coef_rows: list[dict[str, Any]] = []
+        for j, tname in enumerate(term_names):
+            vif_v = vifs[tname]
+            vif_flag = None
+            if vif_v is not None:
+                vif_flag = "high" if vif_v >= 10.0 else ("moderate" if vif_v >= 5.0 else "ok")
+            coef_rows.append(
+                {
+                    "term": tname,
+                    "coef": safe_float(params_arr[j]),
+                    "se": safe_float(bse_arr[j]),
+                    "t_stat": safe_float(tvals_arr[j]),
+                    "p_value": safe_float(pvals_arr[j]),
+                    "p_formatted": format_p_value(safe_float(pvals_arr[j])),
+                    "ci_low": safe_float(ci[j, 0]),
+                    "ci_high": safe_float(ci[j, 1]),
+                    "vif": vif_v,
+                    "vif_flag": vif_flag,
+                }
+            )
+
+        # Influence & residual diagnostics
+        infl = OLSInfluence(fit)
+        fitted = np.asarray(fit.fittedvalues, dtype=np.float64)
+        residuals = np.asarray(fit.resid, dtype=np.float64)
+        std_resid = np.asarray(infl.resid_studentized_internal, dtype=np.float64)
+        leverage = np.asarray(infl.hat_matrix_diag, dtype=np.float64)
+        cooks_d = np.asarray(infl.cooks_distance[0], dtype=np.float64)
+        cooks_threshold = 4.0 / n
+        influential_pos = np.flatnonzero(np.isfinite(cooks_d) & (cooks_d > cooks_threshold))
+
+        # Map row indices cleanly to integer positions / original df.index
+        row_indices = [int(idx) if isinstance(idx, (int, np.integer)) else i for i, idx in enumerate(kept_index)]
+        influential_rows = [
+            {
+                "row_index": row_indices[pos],
+                "cooks_distance": safe_float(cooks_d[pos]),
+                "leverage": safe_float(leverage[pos]),
+                "std_residual": safe_float(std_resid[pos]),
+            }
+            for pos in influential_pos[:50]
+        ]
+
+        # Residual assumption diagnostics
+        shapiro_stat: Optional[float] = None
+        shapiro_p: Optional[float] = None
+        finite_resid = residuals[np.isfinite(residuals)]
+        resid_varies = len(finite_resid) >= 2 and float(np.min(finite_resid)) < float(np.max(finite_resid))
+        if 3 <= n <= 5_000 and resid_varies and len(finite_resid) == n:
+            try:
+                sh = scipy_stats.shapiro(residuals)
+                shapiro_stat = safe_float(sh.statistic)
+                shapiro_p = safe_float(sh.pvalue)
+            except Exception:
+                pass
+        elif n > 5_000:
+            warnings_list.append("Shapiro-Wilk residual normality skipped for n > 5,000; inspect the Normal Q-Q plot.")
+
+        bp_stat: Optional[float] = None
+        bp_p: Optional[float] = None
+        if include_intercept and resid_varies and len(finite_resid) == n:
+            try:
+                lm_stat, lm_p, _, _ = het_breuschpagan(residuals, X_mat)
+                bp_stat = safe_float(lm_stat)
+                bp_p = safe_float(lm_p)
+            except Exception:
+                pass
+
+        high_vif_terms = [r["term"] for r in coef_rows if r["vif"] is not None and r["vif"] >= 10.0]
+        if high_vif_terms:
+            warnings_list.append(f"High multicollinearity detected (VIF >= 10) for: {', '.join(high_vif_terms)}.")
+
+        mse_val = float(np.mean(residuals ** 2)) if len(residuals) else float("nan")
+        rmse = math.sqrt(mse_val) if (math.isfinite(mse_val) and mse_val >= 0.0) else None
+        mse_resid_f = float(fit.mse_resid)
+        resid_se = math.sqrt(mse_resid_f) if (math.isfinite(mse_resid_f) and mse_resid_f >= 0.0) else None
+        dw_val = safe_float(durbin_watson(residuals))
+        r2_f = safe_float(fit.rsquared)
+        adj_r2_f = safe_float(fit.rsquared_adj)
+        f_stat_f = safe_float(fit.fvalue)
+        f_p_f = safe_float(fit.f_pvalue)
+        aic_f = safe_float(fit.aic)
+        bic_f = safe_float(fit.bic)
+        df_model_i = int(fit.df_model)
+        df_resid_i = int(fit.df_resid)
+        finite_cooks = cooks_d[np.isfinite(cooks_d)]
+        max_cooks_f = safe_float(float(np.max(finite_cooks))) if len(finite_cooks) else None
+
+    if rmse is None or r2_f is None:
+        warnings_list.append(
+            "One or more OLS summary metrics overflowed float64 due to extreme data magnitudes; consider rescaling inputs."
+        )
 
     apa = (
         f"Ordinary least squares regression (n = {n}, predictors = {pred_cols_count}) explained "
-        f"R² = {float(fit.rsquared):.4f} (adjusted R² = {float(fit.rsquared_adj):.4f}, RMSE = {rmse:.4g}), "
-        f"F({int(fit.df_model)}, {int(fit.df_resid)}) = {float(fit.fvalue):.3f}, {format_p_value(safe_float(fit.f_pvalue))}."
-        if math.isfinite(float(fit.fvalue))
-        else f"OLS linear regression completed (n = {n}, R² = {float(fit.rsquared):.4f})."
+        f"R² = {r2_f:.4f} (adjusted R² = {adj_r2_f:.4f}, RMSE = {rmse:.4g}), "
+        f"F({df_model_i}, {df_resid_i}) = {f_stat_f:.3f}, {format_p_value(f_p_f)}."
+        if (r2_f is not None and adj_r2_f is not None and rmse is not None and f_stat_f is not None)
+        else (
+            f"OLS linear regression completed (n = {n}, R² = {r2_f:.4f})."
+            if r2_f is not None
+            else f"OLS linear regression completed (n = {n})."
+        )
     )
 
     return sanitize_json(
@@ -224,17 +267,17 @@ def run_ols_regression(
             "excluded_rows": int(len(df) - n),
             "coefficients": coef_rows,
             "model_summary": {
-                "r2": safe_float(fit.rsquared),
-                "adj_r2": safe_float(fit.rsquared_adj),
+                "r2": r2_f,
+                "adj_r2": adj_r2_f,
                 "rmse": safe_float(rmse),
                 "residual_se": safe_float(resid_se),
-                "f_stat": safe_float(fit.fvalue),
-                "df_model": int(fit.df_model),
-                "df_resid": int(fit.df_resid),
-                "f_p": safe_float(fit.f_pvalue),
-                "f_p_formatted": format_p_value(safe_float(fit.f_pvalue)),
-                "aic": safe_float(fit.aic),
-                "bic": safe_float(fit.bic),
+                "f_stat": f_stat_f,
+                "df_model": df_model_i,
+                "df_resid": df_resid_i,
+                "f_p": f_p_f,
+                "f_p_formatted": format_p_value(f_p_f),
+                "aic": aic_f,
+                "bic": bic_f,
                 "durbin_watson": dw_val,
             },
             "diagnostics": {
@@ -245,7 +288,7 @@ def run_ols_regression(
                 "leverage": [safe_float(v) for v in leverage],
                 "cooks_distance": [safe_float(v) for v in cooks_d],
                 "cooks_threshold": safe_float(cooks_threshold),
-                "max_cooks_distance": safe_float(float(np.nanmax(cooks_d))) if len(cooks_d) else None,
+                "max_cooks_distance": max_cooks_f,
                 "n_influential": int(len(influential_pos)),
                 "influential_rows": influential_rows,
                 "shapiro_w": shapiro_stat,
@@ -309,19 +352,23 @@ def _compute_roc_curve_points(y_binary: np.ndarray, scores: np.ndarray) -> tuple
     s_sorted = s[order]
     y_sorted = y[order]
 
-    # Distinct threshold endpoints (keep last index of each tied score block)
-    distinct = np.flatnonzero(np.diff(s_sorted))
-    threshold_idxs = np.r_[distinct, len(y_sorted) - 1]
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        # Distinct threshold endpoints (keep last index of each tied score block)
+        distinct = np.flatnonzero(s_sorted[:-1] != s_sorted[1:])
+        threshold_idxs = np.r_[distinct, len(y_sorted) - 1]
 
-    tps = np.cumsum(y_sorted)[threshold_idxs].astype(np.float64)
-    fps = (1 + threshold_idxs - tps).astype(np.float64)
-    n_pos = float(np.sum(y == 1))
-    n_neg = float(np.sum(y == 0))
+        tps = np.cumsum(y_sorted)[threshold_idxs].astype(np.float64)
+        fps = (1 + threshold_idxs - tps).astype(np.float64)
+        n_pos = float(np.sum(y == 1))
+        n_neg = float(np.sum(y == 0))
 
-    tpr = np.r_[0.0, tps / n_pos]
-    fpr = np.r_[0.0, fps / n_neg]
-    # Threshold for (0, 0) point is max(s) + 1 (finite, JSON-safe)
-    thresholds = np.r_[float(s_sorted[0]) + 1.0, s_sorted[threshold_idxs]]
+        tpr = np.r_[0.0, tps / n_pos]
+        fpr = np.r_[0.0, fps / n_neg]
+        # Threshold for (0, 0) point is max(s) + 1 (finite, JSON-safe)
+        top_thr = float(s_sorted[0]) + 1.0
+        if not math.isfinite(top_thr):
+            top_thr = float(s_sorted[0])
+        thresholds = np.r_[top_thr, s_sorted[threshold_idxs]]
     return fpr, tpr, thresholds
 
 
@@ -589,72 +636,96 @@ def run_logistic_regression(
 
     X_mat = X_df.to_numpy(dtype=np.float64)
     term_names = [str(c) for c in X_df.columns]
-    if int(np.linalg.matrix_rank(X_mat)) < p:
-        raise BioAssayError("Design matrix is rank-deficient (perfect collinearity among predictors).")
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"), warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        if int(np.linalg.matrix_rank(X_mat)) < p:
+            raise BioAssayError("Design matrix is rank-deficient (perfect collinearity among predictors).")
 
     warnings_list: list[str] = []
-    try:
-        model = sm.Logit(y, X_mat)
-        fit = model.fit(disp=False, maxiter=200)
-    except Exception as exc:
-        raise BioAssayError(
-            f"Logistic regression failed to converge (likely complete/quasi-complete separation): {exc}"
-        )
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"), warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        try:
+            model = sm.Logit(y, X_mat)
+            fit = model.fit(disp=False, maxiter=200)
+        except Exception as exc:
+            raise BioAssayError(
+                f"Logistic regression failed to converge (likely complete/quasi-complete separation): {exc}"
+            )
 
-    if not bool(fit.mle_retvals.get("converged", True)):
-        warnings_list.append("MLE optimizer did not fully converge; check for quasi-complete separation.")
+        if not bool(fit.mle_retvals.get("converged", True)):
+            warnings_list.append("MLE optimizer did not fully converge; check for quasi-complete separation.")
 
-    ci_raw = np.asarray(fit.conf_int(alpha=alpha), dtype=np.float64)
-    coef_rows: list[dict[str, Any]] = []
-    for j, tname in enumerate(term_names):
-        b = float(fit.params[j])
-        lo_b, hi_b = float(ci_raw[j, 0]), float(ci_raw[j, 1])
-        or_val = safe_float(math.exp(b)) if math.isfinite(b) and abs(b) < 300.0 else None
-        or_lo = safe_float(math.exp(lo_b)) if math.isfinite(lo_b) and abs(lo_b) < 300.0 else None
-        or_hi = safe_float(math.exp(hi_b)) if math.isfinite(hi_b) and abs(hi_b) < 300.0 else None
-        coef_rows.append(
-            {
-                "term": tname,
-                "coef": safe_float(b),
-                "se": safe_float(fit.bse[j]),
-                "wald_z": safe_float(fit.tvalues[j]),
-                "p_value": safe_float(fit.pvalues[j]),
-                "p_formatted": format_p_value(safe_float(fit.pvalues[j])),
-                "odds_ratio": or_val,
-                "or_ci_low": or_lo,
-                "or_ci_high": or_hi,
-            }
-        )
+        params_arr = np.asarray(fit.params, dtype=np.float64)
+        bse_arr = np.asarray(fit.bse, dtype=np.float64)
+        tvals_arr = np.asarray(fit.tvalues, dtype=np.float64)
+        pvals_arr = np.asarray(fit.pvalues, dtype=np.float64)
+        ci_raw = np.asarray(fit.conf_int(alpha=alpha), dtype=np.float64)
+        probs = np.asarray(fit.predict(X_mat), dtype=np.float64)
+        prsquared_f = safe_float(fit.prsquared)
+        llf_f = safe_float(fit.llf)
+        llnull_f = safe_float(fit.llnull)
+        llr_f = safe_float(fit.llr)
+        df_model_i = int(fit.df_model)
+        llr_p_f = safe_float(fit.llr_pvalue)
+        aic_f = safe_float(fit.aic)
+        bic_f = safe_float(fit.bic)
 
-    probs = np.asarray(fit.predict(X_mat), dtype=np.float64)
-    preds = (probs >= threshold).astype(np.int64)
-    y_int = y.astype(np.int64)
+        if not np.all(np.isfinite(probs)):
+            raise BioAssayError(
+                "Logistic regression produced non-finite predicted probabilities (likely complete separation)."
+            )
 
-    tp = int(np.sum((preds == 1) & (y_int == 1)))
-    fp = int(np.sum((preds == 1) & (y_int == 0)))
-    tn = int(np.sum((preds == 0) & (y_int == 0)))
-    fn = int(np.sum((preds == 0) & (y_int == 1)))
+        coef_rows: list[dict[str, Any]] = []
+        for j, tname in enumerate(term_names):
+            b = float(params_arr[j])
+            lo_b, hi_b = float(ci_raw[j, 0]), float(ci_raw[j, 1])
+            or_val = safe_float(math.exp(b)) if math.isfinite(b) and abs(b) < 300.0 else None
+            or_lo = safe_float(math.exp(lo_b)) if math.isfinite(lo_b) and abs(lo_b) < 300.0 else None
+            or_hi = safe_float(math.exp(hi_b)) if math.isfinite(hi_b) and abs(hi_b) < 300.0 else None
+            coef_rows.append(
+                {
+                    "term": tname,
+                    "coef": safe_float(b),
+                    "se": safe_float(bse_arr[j]),
+                    "wald_z": safe_float(tvals_arr[j]),
+                    "p_value": safe_float(pvals_arr[j]),
+                    "p_formatted": format_p_value(safe_float(pvals_arr[j])),
+                    "odds_ratio": or_val,
+                    "or_ci_low": or_lo,
+                    "or_ci_high": or_hi,
+                }
+            )
 
-    acc = (tp + tn) / n
-    sens = tp / (tp + fn) if (tp + fn) > 0 else None
-    spec = tn / (tn + fp) if (tn + fp) > 0 else None
-    ppv = tp / (tp + fp) if (tp + fp) > 0 else None
-    npv = tn / (tn + fn) if (tn + fn) > 0 else None
-    f1 = (2.0 * tp) / (2.0 * tp + fp + fn) if (2 * tp + fp + fn) > 0 else None
+        preds = (probs >= threshold).astype(np.int64)
+        y_int = y.astype(np.int64)
 
-    hl = _hosmer_lemeshow_test(y, probs)
-    aucs_dl, cov_dl = _fast_delong(y_int, [probs])
-    se_auc = math.sqrt(max(float(cov_dl[0, 0]), 0.0))
-    z_crit = float(scipy_stats.norm.ppf(1.0 - alpha / 2.0))
-    auc_val = float(aucs_dl[0])
+        tp = int(np.sum((preds == 1) & (y_int == 1)))
+        fp = int(np.sum((preds == 1) & (y_int == 0)))
+        tn = int(np.sum((preds == 0) & (y_int == 0)))
+        fn = int(np.sum((preds == 0) & (y_int == 1)))
+
+        acc = (tp + tn) / n
+        sens = tp / (tp + fn) if (tp + fn) > 0 else None
+        spec = tn / (tn + fp) if (tn + fp) > 0 else None
+        ppv = tp / (tp + fp) if (tp + fp) > 0 else None
+        npv = tn / (tn + fn) if (tn + fn) > 0 else None
+        f1 = (2.0 * tp) / (2.0 * tp + fp + fn) if (2 * tp + fp + fn) > 0 else None
+
+        hl = _hosmer_lemeshow_test(y, probs)
+        aucs_dl, cov_dl = _fast_delong(y_int, [probs])
+        se_auc = math.sqrt(max(float(cov_dl[0, 0]), 0.0))
+        z_crit = float(scipy_stats.norm.ppf(1.0 - alpha / 2.0))
+        auc_val = float(aucs_dl[0])
 
     row_indices = [int(idx) if isinstance(idx, (int, np.integer)) else i for i, idx in enumerate(kept_index)]
 
     apa = (
         f"Binary logistic regression predicting {target_col}={pos_label!r} (n = {n}; {n_pos} positive, {n_neg} negative) "
-        f"achieved McFadden pseudo-R² = {float(fit.prsquared):.4f}, LRT χ²({int(fit.df_model)}) = {float(fit.llr):.3f}, "
-        f"{format_p_value(safe_float(fit.llr_pvalue))}, ROC AUC = {auc_val:.4f} "
+        f"achieved McFadden pseudo-R² = {prsquared_f:.4f}, LRT χ²({df_model_i}) = {llr_f:.3f}, "
+        f"{format_p_value(llr_p_f)}, ROC AUC = {auc_val:.4f} "
         f"(95% CI [{max(0.0, auc_val - z_crit * se_auc):.4f}, {min(1.0, auc_val + z_crit * se_auc):.4f}])."
+        if (prsquared_f is not None and llr_f is not None and math.isfinite(auc_val) and math.isfinite(se_auc))
+        else f"Binary logistic regression predicting {target_col}={pos_label!r} completed (n = {n})."
     )
 
     return sanitize_json(
@@ -671,15 +742,15 @@ def run_logistic_regression(
             "excluded_rows": int(len(df) - n),
             "coefficients": coef_rows,
             "model_summary": {
-                "mcfadden_r2": safe_float(fit.prsquared),
-                "log_likelihood": safe_float(fit.llf),
-                "null_log_likelihood": safe_float(fit.llnull),
-                "lrt_chi2": safe_float(fit.llr),
-                "lrt_df": int(fit.df_model),
-                "lrt_p": safe_float(fit.llr_pvalue),
-                "lrt_p_formatted": format_p_value(safe_float(fit.llr_pvalue)),
-                "aic": safe_float(fit.aic),
-                "bic": safe_float(fit.bic),
+                "mcfadden_r2": prsquared_f,
+                "log_likelihood": llf_f,
+                "null_log_likelihood": llnull_f,
+                "lrt_chi2": llr_f,
+                "lrt_df": df_model_i,
+                "lrt_p": llr_p_f,
+                "lrt_p_formatted": format_p_value(llr_p_f),
+                "aic": aic_f,
+                "bic": bic_f,
                 "auc": safe_float(auc_val),
                 "auc_ci_low": safe_float(max(0.0, auc_val - z_crit * se_auc)),
                 "auc_ci_high": safe_float(min(1.0, auc_val + z_crit * se_auc)),

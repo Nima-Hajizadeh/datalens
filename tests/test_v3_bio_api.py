@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import base64
 import inspect
 import json
@@ -381,4 +382,153 @@ def test_all_27_bio_routes_reject_hostile_params_without_http_500() -> None:
                 assert f_resp.status_code in (200, 400), f"FastAPI {path} returned {f_resp.status_code}: {f_resp.text}"
                 b_code, _, _ = _dispatch_json(b_store, "POST", path, {"dataset_id": b_id, "params": hp})
                 assert b_code in (200, 400), f"browser_api {path} returned {b_code}"
+
+
+def test_bug_v3_06_codegen_comment_newline_injection_blocked() -> None:
+    """BUG-V3-06 (Critical): Newlines in bio_spec params must NEVER inject executable Python statements."""
+    f_store = DatasetStore()
+    b_store = DatasetStore()
+    app = main_mod.create_app(f_store)
+    df = pd.DataFrame({"conc": [0.1, 0.5, 1.0, 2.0, 5.0], "rate": [10.0, 40.0, 60.0, 75.0, 90.0]})
+
+    payloads = [
+        ("enzyme_kinetics", {"substrate_col": "conc", "velocity_col": "rate", "model": "michaelis_menten)\nPWNED = True\n#"}),
+        ("power_analysis", {"test_type": "two_sample_t)\nPWNED = True\n#", "solve_for": "power)\nPWNED = True\n#", "effect_size": 0.5}),
+        ("dose_response", {"dose_col": "conc", "response_col": "rate", "model": "4pl\nPWNED = True\n#"}),
+        ("standard_curve", {"conc_col": "conc", "signal_col": "rate", "model": "linear\nPWNED = True\n#"}),
+        ("growth_curve", {"time_col": "conc", "value_col": "rate", "model": "gompertz\nPWNED = True\n#"}),
+        ("qpcr", {"sample_col": "conc", "group_col": "conc", "gene_col": "conc", "ct_col": "rate", "method": "livak\nPWNED = True\n#"}),
+        ("outlier_detection", {"value_col": "rate", "method": "rout\nPWNED = True\n#"}),
+        ("kaplan_meier", {"time_col": "conc", "event_col": "rate", "log_rank_method": "mantel_cox\nPWNED = True\n#"}),
+        ("cox_ph", {"time_col": "conc", "event_col": "rate", "covariate_cols": ["conc"], "ties": "efron\nPWNED = True\n#"}),
+    ]
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        f_id, b_id = _upload_csv_both(client, b_store, "puro.csv", df)
+        for atype, prm in payloads:
+            f_resp = client.post(
+                "/api/generate-code",
+                json={"dataset_id": f_id, "bio_spec": {"analysis_type": atype, "params": prm}},
+            )
+            b_st, _, b_data = _dispatch_json(
+                b_store,
+                "POST",
+                "/api/generate-code",
+                {"dataset_id": b_id, "bio_spec": {"analysis_type": atype, "params": prm}},
+            )
+            assert f_resp.status_code in (200, 400), (atype, f_resp.status_code, f_resp.text[:200])
+            assert b_st == f_resp.status_code
+            if f_resp.status_code == 200:
+                code = f_resp.json()["code"]
+                assert code == b_data["code"]
+                tree = ast.parse(code)
+                injected = [n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id.upper() == "PWNED"]
+                assert not injected, f"CRITICAL code injection succeeded on {atype}:\n{code}"
+
+
+def test_bug_v3_07_valid_none_optional_params_never_500_in_bio_or_codegen() -> None:
+    """BUG-V3-07 (High): Valid optional None params (e.g. power_analysis solve_for='power', power=None) never HTTP 500."""
+    f_store = DatasetStore()
+    b_store = DatasetStore()
+    app = main_mod.create_app(f_store)
+    df = pd.DataFrame(
+        {
+            "conc": [0.02, 0.06, 0.11, 0.22, 0.56, 1.10, 2.0, 4.0],
+            "rate": [50.0, 95.0, 125.0, 155.0, 195.0, 205.0, 210.0, 212.0],
+        }
+    )
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        f_id, b_id = _upload_csv_both(client, b_store, "assay.csv", df)
+
+        cases: list[tuple[str, bool, dict[str, Any]]] = [
+            ("/api/bio/stats/power", False, {"test_type": "two_sample_t", "solve_for": "power", "effect_size": 0.5, "n_per_group": 25, "power": None}),
+            ("/api/bio/stats/power", False, {"test_type": "two_sample_t", "solve_for": "effect_size", "power": 0.8, "n_per_group": 25, "effect_size": None}),
+            ("/api/bio/standard-curve", True, {"conc_col": "conc", "signal_col": "rate", "model": "linear", "default_dilution": None}),
+            ("/api/bio/cluster/kmeans", True, {"feature_cols": ["conc", "rate"], "k": None, "seed": None}),
+            ("/api/bio/cluster/tsne", True, {"feature_cols": ["conc", "rate"], "perplexity": None, "n_iter": None, "learning_rate": None, "seed": None}),
+            ("/api/bio/stats/deming", True, {"x_col": "conc", "y_col": "rate", "error_ratio": None}),
+            ("/api/bio/stats/outliers", True, {"value_col": "rate", "method": "rout", "q_fdr": None, "alpha": None}),
+            ("/api/bio/cytometry", True, {"x_col": "conc", "y_col": "rate", "cofactor": None}),
+        ]
+        for path, needs_ds, prm in cases:
+            f_payload = {"dataset_id": f_id if needs_ds else None, "params": prm}
+            b_payload = {"dataset_id": b_id if needs_ds else None, "params": prm}
+            f_r = client.post(path, json=f_payload)
+            b_st, _, b_d = _dispatch_json(b_store, "POST", path, b_payload)
+            assert f_r.status_code == 200, f"FastAPI {path} returned {f_r.status_code}: {f_r.text[:250]}"
+            assert b_st == 200, f"browser_api {path} returned {b_st}: {b_d}"
+            assert isinstance(f_r.json().get("python_code"), str) and f_r.json()["python_code"].strip()
+
+        power_bio_spec = {
+            "analysis_type": "power_analysis",
+            "params": {"test_type": "two_sample_t", "solve_for": "power", "effect_size": 0.5, "n_per_group": 25, "power": None},
+        }
+        for ep in ("/api/generate-code", "/api/export/notebook"):
+            f_r = client.post(ep, json={"dataset_id": f_id, "bio_spec": power_bio_spec})
+            b_st, _, _ = _dispatch_json(b_store, "POST", ep, {"dataset_id": b_id, "bio_spec": power_bio_spec})
+            assert f_r.status_code == 200, f"FastAPI {ep} with power=None failed: {f_r.text[:250]}"
+            assert b_st == 200, f"browser_api {ep} with power=None failed: {b_st}"
+
+
+def test_bug_v3_08_zero_runtime_warnings_on_freireich_km_and_degenerate_bio_inputs() -> None:
+    """BUG-V3-08 (Medium): Standard Freireich 6-MP KM and extreme/separated bio inputs must emit 0 RuntimeWarnings."""
+    f_store = DatasetStore()
+    b_store = DatasetStore()
+    app = main_mod.create_app(f_store)
+
+    df_surv = pd.DataFrame(
+        {
+            "time": [6, 6, 6, 6, 7, 9, 10, 10, 11, 13, 16, 17, 19, 20, 22, 23, 25, 32, 32, 34, 35, 1, 1, 2, 2, 3, 4, 4, 5, 5, 8, 8, 8, 8, 11, 11, 12, 12, 15, 17, 22, 23],
+            "event": [1, 1, 1, 0, 1, 0, 1, 0, 0, 1, 1, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0] + [1] * 21,
+            "arm": ["6MP"] * 21 + ["Control"] * 21,
+        }
+    )
+    df_deg = pd.DataFrame(
+        {
+            "grp": ["A"] * 4 + ["B"] * 4,
+            "x": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
+            "y": [10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0],
+            "ext": [1e308, -1e308, 1e308, -1e308, 1e308, -1e308, 1e308, -1e308],
+            "sep_y": [0, 0, 0, 0, 1, 1, 1, 1],
+        }
+    )
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        f_surv_id, b_surv_id = _upload_csv_both(client, b_store, "freireich.csv", df_surv)
+        with warnings.catch_warnings(record=True) as w_km:
+            warnings.simplefilter("always", RuntimeWarning)
+            f_km = client.post(
+                "/api/bio/survival/kaplan-meier",
+                json={"dataset_id": f_surv_id, "params": {"time_col": "time", "event_col": "event", "group_col": "arm"}},
+            )
+            b_km_st, _, b_km_data = _dispatch_json(
+                b_store,
+                "POST",
+                "/api/bio/survival/kaplan-meier",
+                {"dataset_id": b_surv_id, "params": {"time_col": "time", "event_col": "event", "group_col": "arm"}},
+            )
+        assert f_km.status_code == 200 and b_km_st == 200
+        assert f_km.json() == b_km_data
+        assert w_km == [], f"Unexpected RuntimeWarnings on Freireich 6-MP KM: {[str(w.message) for w in w_km]}"
+
+        f_deg_id, b_deg_id = _upload_csv_both(client, b_store, "deg.csv", df_deg)
+        for path, prm in [
+            ("/api/bio/regression/ols", {"target_col": "ext", "feature_cols": ["x"]}),
+            ("/api/bio/regression/logistic", {"target_col": "sep_y", "feature_cols": ["x"]}),
+            ("/api/bio/stats/bland-altman", {"method_a_col": "ext", "method_b_col": "y"}),
+            ("/api/bio/stats/outliers", {"value_col": "ext", "method": "grubbs"}),
+            ("/api/bio/markers", {"group_col": "grp", "group_a": "A", "group_b": "B", "feature_cols": ["ext"]}),
+            ("/api/bio/cytometry", {"x_col": "ext", "y_col": "y"}),
+        ]:
+            with warnings.catch_warnings(record=True) as w_deg:
+                warnings.simplefilter("always", RuntimeWarning)
+                f_d = client.post(path, json={"dataset_id": f_deg_id, "params": prm})
+                b_d_st, _, b_d = _dispatch_json(b_store, "POST", path, {"dataset_id": b_deg_id, "params": prm})
+            assert f_d.status_code in (200, 400), f"FastAPI {path} returned {f_d.status_code}: {f_d.text[:250]}"
+            assert b_d_st == f_d.status_code
+            if f_d.status_code == 200:
+                json.dumps(f_d.json(), allow_nan=False)
+                json.dumps(b_d, allow_nan=False)
+            assert w_deg == [], f"Unexpected RuntimeWarnings on {path}: {[str(w.message) for w in w_deg]}"
 
