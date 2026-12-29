@@ -153,11 +153,15 @@ export function stringifyStrictJson(payload) {
  * (Ryu shortest-round-trip digits, scientific notation for 0 < |x| < 1e-4 or |x| >= 1e16
  * with 2-digit zero-padded exponents like `e-08`, and `.0` for whole floats in float columns).
  */
-function formatPythonNumber(val, isIntCol) {
+function formatPythonNumber(val, isIntCol, preserveNegZero = false) {
   if (!Number.isFinite(val)) {
     return val > 0 ? "inf" : "-inf";
   }
-  const clean = Object.is(val, -0) ? 0 : val;
+  if (Object.is(val, -0)) {
+    if (isIntCol) return "0";
+    return preserveNegZero ? "-0.0" : "0.0";
+  }
+  const clean = val;
   if (isIntCol && Number.isInteger(clean)) {
     return String(clean);
   }
@@ -165,7 +169,7 @@ function formatPythonNumber(val, isIntCol) {
     return "0.0";
   }
   const abs = Math.abs(clean);
-  let s = String(clean);
+  const s = String(clean);
   if (abs < 1e-4 || abs >= 1e16) {
     if (!s.includes("e") && !s.includes("E")) {
       // JS uses fixed notation for 1e-6 <= |x| < 1e-4; convert exact Ryu digits to scientific.
@@ -192,7 +196,7 @@ function formatPythonNumber(val, isIntCol) {
 }
 
 function formatNumForSearch(val, isIntCol) {
-  return formatPythonNumber(val, isIntCol);
+  return formatPythonNumber(val, isIntCol, true);
 }
 
 function formatNumToCleanString(val) {
@@ -205,14 +209,14 @@ function formatNumToCleanString(val) {
   if (Number.isInteger(val) && Math.abs(val) < JS_MAX_SAFE_INT) {
     return String(Object.is(val, -0) ? 0 : val);
   }
-  return formatPythonNumber(val, false);
+  return formatPythonNumber(val, false, false);
 }
 
 function formatNumForCsvExport(val, isIntCol) {
   if (Number.isNaN(val)) {
     return "";
   }
-  return formatPythonNumber(val, isIntCol);
+  return formatPythonNumber(val, isIntCol, true);
 }
 
 export function sanitizeExportFilename(originalFilename, fmt) {
@@ -431,13 +435,15 @@ function parseDelimitedToColumns(text, delimiter) {
   function readNextRow() {
     if (pos >= len) return null;
     const row = [];
+    let hadQuote = false;
     while (true) {
       if (pos >= len) {
         row.push("");
-        return row;
+        return { cells: row, hadQuote };
       }
       const c = text.charCodeAt(pos);
       if (c === 34) {
+        hadQuote = true;
         pos += 1;
         let field = "";
         let start = pos;
@@ -457,6 +463,19 @@ function parseDelimitedToColumns(text, delimiter) {
             pos += 1;
           }
         }
+        // Consume any trailing unquoted characters after closing quote up to delimiter/newline (BUG-V3-03)
+        if (pos < len) {
+          const nextAfterQuote = text.charCodeAt(pos);
+          if (nextAfterQuote !== delimCode && nextAfterQuote !== 13 && nextAfterQuote !== 10) {
+            const trailStart = pos;
+            while (pos < len) {
+              const tc = text.charCodeAt(pos);
+              if (tc === delimCode || tc === 13 || tc === 10) break;
+              pos += 1;
+            }
+            field += text.slice(trailStart, pos);
+          }
+        }
         row.push(field);
         if (pos < len) {
           const next = text.charCodeAt(pos);
@@ -467,14 +486,14 @@ function parseDelimitedToColumns(text, delimiter) {
           if (next === 13) {
             pos += 1;
             if (pos < len && text.charCodeAt(pos) === 10) pos += 1;
-            return row;
+            return { cells: row, hadQuote };
           }
           if (next === 10) {
             pos += 1;
-            return row;
+            return { cells: row, hadQuote };
           }
         }
-        return row;
+        return { cells: row, hadQuote };
       } else {
         const start = pos;
         while (pos < len) {
@@ -483,7 +502,7 @@ function parseDelimitedToColumns(text, delimiter) {
           pos += 1;
         }
         row.push(text.slice(start, pos));
-        if (pos >= len) return row;
+        if (pos >= len) return { cells: row, hadQuote };
         const ch = text.charCodeAt(pos);
         if (ch === delimCode) {
           pos += 1;
@@ -492,11 +511,11 @@ function parseDelimitedToColumns(text, delimiter) {
         if (ch === 13) {
           pos += 1;
           if (pos < len && text.charCodeAt(pos) === 10) pos += 1;
-          return row;
+          return { cells: row, hadQuote };
         }
         if (ch === 10) {
           pos += 1;
-          return row;
+          return { cells: row, hadQuote };
         }
       }
     }
@@ -504,9 +523,10 @@ function parseDelimitedToColumns(text, delimiter) {
 
   let rawHeaders = null;
   while (pos < len) {
-    const row = readNextRow();
-    if (row === null) break;
-    if (row.length === 1 && row[0].trim() === "") continue;
+    const parsedRow = readNextRow();
+    if (parsedRow === null) break;
+    const row = parsedRow.cells;
+    if (!parsedRow.hadQuote && row.length === 1 && row[0].trim() === "") continue;
     if (row.some((cell) => cell.trim() !== "")) {
       rawHeaders = row;
       break;
@@ -520,9 +540,20 @@ function parseDelimitedToColumns(text, delimiter) {
   const rawColumns = Array.from({ length: nCols }, () => []);
   let numRows = 0;
 
-  // Fast path when remaining body contains no quotes
+  // Fast path only when body has no quotes AND no bare CR (\r not followed by \n) (BUG-V3-02)
   const hasQuotes = text.indexOf('"', pos) !== -1;
+  let hasBareCr = false;
   if (!hasQuotes) {
+    let crIdx = text.indexOf("\r", pos);
+    while (crIdx !== -1) {
+      if (crIdx + 1 >= len || text.charCodeAt(crIdx + 1) !== 10) {
+        hasBareCr = true;
+        break;
+      }
+      crIdx = text.indexOf("\r", crIdx + 2);
+    }
+  }
+  if (!hasQuotes && !hasBareCr) {
     while (pos < len) {
       let lineEnd = text.indexOf("\n", pos);
       let nextPos;
@@ -566,11 +597,12 @@ function parseDelimitedToColumns(text, delimiter) {
     return { rawHeaders, rawColumns, numRows };
   }
 
-  // General RFC-4180 quoted path
+  // General RFC-4180 quoted & bare-CR path (preserves explicitly quoted "" in 1-col files; BUG-V3-03)
   while (pos < len) {
-    const row = readNextRow();
-    if (row === null) break;
-    if (row.length === 1 && row[0] === "") continue;
+    const parsedRow = readNextRow();
+    if (parsedRow === null) break;
+    const row = parsedRow.cells;
+    if (!parsedRow.hadQuote && row.length === 1 && row[0] === "") continue;
     for (let c = 0; c < nCols; c += 1) {
       const v = c < row.length ? row[c] : "";
       rawColumns[c].push(MISSING_TOKENS_SET.has(v) ? null : v);
@@ -731,37 +763,96 @@ function parseJsonRecords(text, filename) {
   );
 }
 
-function disambiguateHeaders(rawHeaders) {
+/**
+ * Disambiguate empty and duplicate headers identically to Pandas `dedup_names`
+ * (pre-reserving all explicit column names so `a,a,a.1` becomes `['a', 'a.2', 'a.1']`; BUG-V3-04).
+ */
+function disambiguateHeaders(rawHeaders, isDelimited = true) {
   const warnings = [];
-  const seen = new Set();
-  const finalHeaders = [];
+  const normalizedRaw = rawHeaders.map((h) => (h === null || h === undefined ? "" : String(h)));
+  const rawCounts = new Map();
+  for (const name of normalizedRaw) {
+    rawCounts.set(name, (rawCounts.get(name) || 0) + 1);
+  }
 
-  for (let idx = 0; idx < rawHeaders.length; idx += 1) {
-    const rawName =
-      rawHeaders[idx] === null || rawHeaders[idx] === undefined ? "" : String(rawHeaders[idx]);
-    if (rawName === "") {
-      let candidate = `Unnamed: ${idx}`;
-      let suffix = 1;
-      while (seen.has(candidate)) {
-        candidate = `Unnamed: ${idx}.${suffix}`;
-        suffix += 1;
+  if (!isDelimited) {
+    // Matches backend/ingest.py::_disambiguate_headers for JSON/non-delimited inputs
+    const seen = new Set();
+    const finalHeaders = [];
+    for (let idx = 0; idx < normalizedRaw.length; idx += 1) {
+      const rawName = normalizedRaw[idx];
+      if (rawName === "") {
+        let candidate = `Unnamed: ${idx}`;
+        let suffix = 1;
+        while (seen.has(candidate)) {
+          candidate = `Unnamed: ${idx}.${suffix}`;
+          suffix += 1;
+        }
+        seen.add(candidate);
+        finalHeaders.push(candidate);
+        warnings.push(`Empty column header was renamed to '${candidate}'.`);
+      } else if (!seen.has(rawName)) {
+        seen.add(rawName);
+        finalHeaders.push(rawName);
+      } else {
+        let suffix = 1;
+        let candidate = `${rawName}.${suffix}`;
+        while (seen.has(candidate)) {
+          suffix += 1;
+          candidate = `${rawName}.${suffix}`;
+        }
+        seen.add(candidate);
+        finalHeaders.push(candidate);
+        warnings.push(`Duplicate column '${rawName}' was renamed to '${candidate}'.`);
       }
-      seen.add(candidate);
-      finalHeaders.push(candidate);
-      warnings.push(`Empty column header was renamed to '${candidate}'.`);
-    } else if (!seen.has(rawName)) {
-      seen.add(rawName);
-      finalHeaders.push(rawName);
+    }
+    return { finalHeaders, warnings };
+  }
+
+  // Matches Pandas pd.read_csv header deduplication + _collect_header_rename_warnings
+  const explicitSet = new Set(normalizedRaw.filter((n) => n !== ""));
+  const baseNames = normalizedRaw.map((n, idx) => (n === "" ? `Unnamed: ${idx}` : n));
+  const reserved = new Set(baseNames);
+  const emitted = new Set();
+  const dupCounters = new Map();
+  const finalHeaders = new Array(normalizedRaw.length);
+
+  for (let idx = 0; idx < normalizedRaw.length; idx += 1) {
+    const rawName = normalizedRaw[idx];
+    const base = baseNames[idx];
+    let actual;
+    if (rawName === "" && explicitSet.has(base)) {
+      // Explicit literal "Unnamed: k" takes priority over synthetic empty column at index k
+      let suffix = 1;
+      let candidate = `${base}.${suffix}`;
+      while (reserved.has(candidate) || emitted.has(candidate)) {
+        suffix += 1;
+        candidate = `${base}.${suffix}`;
+      }
+      actual = candidate;
+    } else if (!emitted.has(base)) {
+      actual = base;
     } else {
-      let suffix = 1;
-      let candidate = `${rawName}.${suffix}`;
-      while (seen.has(candidate)) {
+      let suffix = (dupCounters.get(base) || 0) + 1;
+      let candidate = `${base}.${suffix}`;
+      while (reserved.has(candidate) || emitted.has(candidate)) {
         suffix += 1;
-        candidate = `${rawName}.${suffix}`;
+        candidate = `${base}.${suffix}`;
       }
-      seen.add(candidate);
-      finalHeaders.push(candidate);
-      warnings.push(`Duplicate column '${rawName}' was renamed to '${candidate}'.`);
+      dupCounters.set(base, suffix);
+      actual = candidate;
+    }
+    emitted.add(actual);
+    finalHeaders[idx] = actual;
+
+    if (rawName !== actual) {
+      if ((rawCounts.get(rawName) || 0) > 1) {
+        warnings.push(`Duplicate column '${rawName}' was renamed to '${actual}'.`);
+      } else if (rawName === "") {
+        warnings.push(`Empty column header was renamed to '${actual}'.`);
+      } else {
+        warnings.push(`Column '${rawName}' was renamed to '${actual}'.`);
+      }
     }
   }
   return { finalHeaders, warnings };
@@ -1077,7 +1168,7 @@ export function ingestJsonBytes(rawBytes, filename, opts = {}) {
   const sourceFormat = opts.sourceFormat ?? detectFileFormat(filename);
   const { encoding, text } = detectEncodingAndDecode(bytes);
   const { rawHeaders, cellColumns, numRows } = parseJsonRecords(text, filename);
-  const { finalHeaders, warnings: headerWarnings } = disambiguateHeaders(rawHeaders);
+  const { finalHeaders, warnings: headerWarnings } = disambiguateHeaders(rawHeaders, false);
 
   // Mirror _build_column_series_from_cells: native numeric cols (no bools, no >=1e15 ints) stay numeric
   const preTyped = new Array(cellColumns.length);
@@ -1299,9 +1390,22 @@ function requireNonEmptyText(val, column, op) {
 }
 
 function compileRegex(pattern, column) {
-  const cleaned = pattern.startsWith("(?i)") ? pattern.slice(4) : pattern;
+  // Translate leading Python inline flags (?i), (?m), (?s), (?ims), (?a), (?u) to JS RegExp flags (BUG-V3-05)
+  let cleaned = pattern;
+  const flagSet = new Set(["i"]);
+  const inlineFlagPrefix = /^\(\?([aimsu]+)\)/;
+  while (inlineFlagPrefix.test(cleaned)) {
+    const match = inlineFlagPrefix.exec(cleaned);
+    for (const ch of match[1]) {
+      if (ch === "m" || ch === "s" || ch === "i") {
+        flagSet.add(ch);
+      }
+    }
+    cleaned = cleaned.slice(match[0].length);
+  }
+  const flags = Array.from(flagSet).join("");
   try {
-    return new RegExp(cleaned, "i");
+    return new RegExp(cleaned, flags);
   } catch (err) {
     throw new EngineError(
       400,
@@ -1633,6 +1737,29 @@ function evaluateSearchMask(ds, query, searchColumns) {
 }
 
 /**
+ * Exact Unicode code-point string comparison matching Python `str < str`
+ * (avoids UTF-16 surrogate-pair inversion where astral emoji sort before U+E000..U+FFFF; BUG-V3-05).
+ */
+function compareCodePoints(a, b) {
+  if (a === b) return 0;
+  const lenA = a.length;
+  const lenB = b.length;
+  for (let i = 0; i < lenA && i < lenB; i += 1) {
+    const ca = a.charCodeAt(i);
+    const cb = b.charCodeAt(i);
+    if (ca !== cb) {
+      if (ca < 0xd800 && cb < 0xd800) {
+        return ca < cb ? -1 : 1;
+      }
+      const pa = a.codePointAt(i);
+      const pb = b.codePointAt(i);
+      return pa < pb ? -1 : 1;
+    }
+  }
+  return lenA - lenB;
+}
+
+/**
  * Apply FilterState (rules/groups, global search, M3 row_indices lasso mask, and
  * stable mergesort with missing values ALWAYS last) -> sorted Array<int> of row indices.
  */
@@ -1722,7 +1849,7 @@ export function applyFilterStateToIndices(ds, filterState) {
           const a = vals[ia];
           const b = vals[ib];
           if (a === null || b === null) return a === null && b === null ? 0 : a === null ? 1 : -1;
-          const cmp = a < b ? -1 : a > b ? 1 : 0;
+          const cmp = compareCodePoints(a, b);
           return asc ? cmp : -cmp;
         });
       }
@@ -1748,7 +1875,8 @@ export function applyFilterStateToIndices(ds, filterState) {
               if (a === null && b === null) continue;
               return a === null ? 1 : -1;
             }
-            if (a !== b) return asc ? (a < b ? -1 : 1) : a < b ? 1 : -1;
+            const cmp = compareCodePoints(a, b);
+            if (cmp !== 0) return asc ? cmp : -cmp;
           }
         }
         return 0;
@@ -1861,6 +1989,10 @@ function linearQuantileSorted(sorted, q) {
   const vHi = sorted[hi];
   if (vLo === vHi) return vLo;
   const diff = vHi - vLo;
+  // Guard finite difference overflow (e.g., [-1e308, 1e308] at q=0.5 -> 0, not -Inf; BUG-V3-05)
+  if (!Number.isFinite(diff) && Number.isFinite(vLo) && Number.isFinite(vHi)) {
+    return vLo * (1 - frac) + vHi * frac;
+  }
   return frac >= 0.5 ? vHi - diff * (1 - frac) : vLo + diff * frac;
 }
 
